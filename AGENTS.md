@@ -2,6 +2,15 @@
 
 An agentic ops department for your home lab.
 
+## Workflow
+
+- **GitHub flow.** Branch `issue/<n>-<slug>` from `main`, open a PR into `main`, squash-merge it. Never commit straight to `main` once branch protection is on.
+- **CI gates every merge:** ruff, ruff format, pyright (strict), pytest and gitleaks. Every merge to `main` deploys.
+- **One GitHub milestone per phase** (Phase 1 to Phase 4). Phase work is tracked as issues under its milestone.
+- **Size work to a 2-hour block,** and end each block on something that runs.
+- **Keep the real rack out of the repo.** Code, docs, commits, issues and PRs use only the fictional Base rack. The public-denylist pre-commit hook reads its patterns from `~/.config/ops-desk/public-denylist`, outside the repo on purpose.
+- **Read `GLOSSARY.md` and `docs/adr/` before designing.** Use the glossary's terms, and raise any conflict with an ADR instead of quietly overriding it.
+
 ## Agent skills
 
 ### Issue tracker
