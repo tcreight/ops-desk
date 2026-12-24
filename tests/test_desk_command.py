@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from ops_desk.desk import __main__ as desk_main
 from ops_desk.desk.__main__ import main, parse_args
+from ops_desk.lab.simulated import SimulatedLab
 
 
 def test_desk_is_an_installed_command() -> None:
@@ -44,3 +46,23 @@ def test_a_bad_scenario_stops_the_desk_before_it_serves(
         main(["--scenario", str(bad)])
     assert raised.value.code == 2
     assert "seed: Field required" in capsys.readouterr().err
+
+
+def test_the_desk_serves_the_scenario_it_was_started_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chosen = tmp_path / "chosen.yaml"
+    chosen.write_text("name: chosen\nseed: 4\nlab_clock: 2026-12-01T03:00:00Z\n")
+    served: list[SimulatedLab] = []
+
+    def fake_create_app(lab: SimulatedLab) -> str:
+        served.append(lab)
+        return "app"
+
+    # Stand in for the web app and the server: this test is about which lab
+    # main() hands to the Desk, not about serving it.
+    monkeypatch.setattr(desk_main, "create_app", fake_create_app)
+    monkeypatch.setattr(desk_main.uvicorn, "run", lambda *args, **kwargs: None)
+    main(["--scenario", str(chosen)])
+    (lab,) = served
+    assert lab.scenario.name == "chosen"

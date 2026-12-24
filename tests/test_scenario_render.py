@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from importlib.resources.abc import Traversable
 from pathlib import Path
 
@@ -95,3 +98,29 @@ def test_every_packaged_scenario_matches_its_committed_render(scenario: Traversa
     assert render(SimulatedLab(load_scenario(scenario))) == committed.read_text(), (
         f"the render changed; review it, then regenerate with: {regenerate}"
     )
+
+
+def test_a_packaged_scenario_exercises_every_kind_of_change() -> None:
+    # base.yaml has no changes, so the golden test needs a second Scenario
+    # to pin down adds, removals, changes and moves across processes.
+    assert "reshaped-rack.yaml" in [entry.name for entry in SCENARIO_FILES]
+
+
+def _render_in_a_new_process(path: str, hash_seed: str) -> str:
+    result = subprocess.run(
+        [sys.executable, "-m", "ops_desk.lab.cli", "render", path],
+        env={**os.environ, "PYTHONHASHSEED": hash_seed},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout
+
+
+def test_render_does_not_depend_on_hash_randomization(changed: Path) -> None:
+    # Rendering twice in one process can't catch an order that comes from a
+    # set: both runs share one hash seed. Two processes with different seeds can.
+    first = _render_in_a_new_process(str(changed), "1")
+    second = _render_in_a_new_process(str(changed), "2")
+    assert first == second
+    assert first == render_file(changed)

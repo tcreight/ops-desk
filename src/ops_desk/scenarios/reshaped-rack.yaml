@@ -1,0 +1,21 @@
+# The Base rack reshaped by every kind of change a Scenario can make: a host
+# added, removed and changed, and containers added, removed and moved. No
+# Faults. Its committed render pins the result of each change (ADR-0006).
+name: reshaped-rack
+seed: 7
+lab_clock: 2026-12-01T03:00:00Z
+hosts:
+  add:
+    - {name: pve-4, role: proxmox-node, address: 198.51.100.14, cpu_cores: 16, memory_gib: 128}
+  remove: [gpu-1]
+  change:
+    pve-2: {memory_gib: 64}
+containers:
+  add:
+    - {name: secrets, host: pve-4, service: openbao}
+  remove: [llm, notebooks]
+  change:
+    media: {host: pve-4}
+incidents:
+  - {id: INC-1, summary: pve-2 memory pressure, fired_at: 2026-12-01T02:55:00Z, subject: pve-2}
+  - {id: INC-2, summary: "why is the media server slow?", fired_at: 2026-12-01T03:00:00Z}
