@@ -18,6 +18,8 @@ dependencies = [
 [project.scripts]
 # `uv run desk` starts the Desk locally (see README).
 desk = "ops_desk.desk.__main__:main"
+# `uv run scenario render <file>` prints a Scenario's generated state.
+scenario = "ops_desk.lab.cli:main"
 
 [dependency-groups]
 # `uv sync` installs this group by default, so a fresh clone gets every gate.
