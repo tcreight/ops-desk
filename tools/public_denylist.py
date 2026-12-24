@@ -8,8 +8,11 @@ refuse are listed OUTSIDE the repo, one regular expression per line, in
 the strings it protects. Blank lines and lines starting with ``#`` are
 ignored.
 
-Copied from opnsense-agent's tools/public_denylist.py; only the path, the
-environment variable and the wording differ.
+Started as a copy of opnsense-agent's tools/public_denylist.py. Besides the
+path, the environment variable and the wording, it differs in three ways that
+the original lacks: it scans files that are not UTF-8, it fails closed on read
+errors other than a vanished file, and it fails when the environment variable
+names a missing file. Keep these in mind when syncing fixes between the two.
 
 Run by pre-commit at two stages:
 - ``pre-commit``: pre-commit passes the staged files (it stashes unstaged
