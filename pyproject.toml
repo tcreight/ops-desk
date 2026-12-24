@@ -10,6 +10,8 @@ authors = [{ name = "Tyler Creighton" }]
 dependencies = [
     "fastapi>=0.168",
     "mcp>=2.4,<3",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.5",
     "uvicorn>=0.58",
 ]
 
@@ -24,6 +26,7 @@ dev = [
     "pyright>=1.1.400",
     "pytest>=8.3",
     "ruff>=0.15",
+    "types-pyyaml>=6.0.12.20261223",
 ]
 
 [build-system]
