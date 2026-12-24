@@ -1,0 +1,53 @@
+[project]
+name = "ops-desk"
+version = "0.1.0"
+description = "An on-call engineer for a homelab rack: an agent that investigates alerts against a Simulated lab."
+readme = "README.md"
+requires-python = ">=3.14"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Tyler Creighton" }]
+dependencies = []
+
+[dependency-groups]
+# `uv sync` installs this group by default, so a fresh clone gets every gate.
+dev = [
+    "pre-commit>=4.0",
+    "pyright>=1.1.400",
+    "pytest>=8.3",
+    "ruff>=0.15",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+# Docs carry example snippets that must stay verbatim.
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "A", "C4", "T20", "RET", "SIM", "TID"]
+ignore = ["E501"] # line length is the formatter's job
+
+[tool.ruff.lint.per-file-ignores]
+# Repo tooling run as a git hook: stderr output is its interface.
+"tools/**" = ["T201"]
+
+# The ADR-0004 import boundary lives in src/ops_desk/oncall/ruff.toml, which
+# extends this file and applies only to the On-call agent's package.
+
+[tool.pyright]
+include = ["src", "tests", "tools"]
+pythonVersion = "3.14"
+typeCheckingMode = "strict"
+reportMissingImports = "error"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Lets tests import repo tooling (`tools.public_denylist`), which is not part
+# of the installed package.
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
