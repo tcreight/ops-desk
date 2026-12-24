@@ -331,3 +331,79 @@ incidents:
         )
     )
     assert "incidents[1].id: duplicate Incident id 'INC-1'" in message
+
+
+# --- Review round 1 ---------------------------------------------------------
+
+
+def test_a_duplicate_top_level_key_is_an_error_not_a_dropped_block(tmp_path: Path) -> None:
+    # YAML parsers keep the last copy of a repeated key and drop the rest, so
+    # without this check `remove: [gpu-1]` would vanish without a word.
+    message = error_for(
+        write(
+            tmp_path,
+            """\
+hosts:
+  remove: [gpu-1]
+hosts:
+  change:
+    pve-2: {memory_gib: 64}
+""",
+        )
+    )
+    assert "invalid YAML at line 6, column 1: duplicate key 'hosts'" in message
+
+
+def test_a_duplicate_key_inside_a_block_is_an_error(tmp_path: Path) -> None:
+    message = error_for(
+        write(tmp_path, "hosts:\n  change: {pve-2: {memory_gib: 64}, pve-2: {memory_gib: 32}}\n")
+    )
+    assert "invalid YAML at line 5, column 37: duplicate key 'pve-2'" in message
+
+
+@pytest.mark.parametrize(
+    ("header", "field"),
+    [
+        ("name: t\nseed: true\nlab_clock: 2026-12-01T03:00:00Z\n", "seed"),
+        ("name: t\nseed: '3'\nlab_clock: 2026-12-01T03:00:00Z\n", "seed"),
+    ],
+)
+def test_integers_are_not_coerced_from_bools_or_strings(
+    tmp_path: Path, header: str, field: str
+) -> None:
+    assert f"{field}: Input should be a valid integer" in error_for(
+        write(tmp_path, "", header=header)
+    )
+
+
+def test_host_integers_are_not_coerced_from_strings(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  change:\n    pve-2: {cpu_cores: '8'}\n"))
+    assert "hosts.change.pve-2.cpu_cores: Input should be a valid integer" in message
+
+
+def test_an_added_container_needs_a_name_and_a_service(tmp_path: Path) -> None:
+    message = error_for(
+        write(tmp_path, "containers:\n  add:\n    - {name: '', host: pve-1, service: ''}\n")
+    )
+    assert "containers.add[0].name" in message
+    assert "containers.add[0].service" in message
+
+
+def test_removing_the_same_host_twice_says_so(tmp_path: Path) -> None:
+    message = error_for(
+        write(
+            tmp_path,
+            "hosts:\n  remove: [gpu-1, gpu-1]\ncontainers:\n  remove: [llm, notebooks]\n",
+        )
+    )
+    assert "hosts.remove[1]: 'gpu-1' is already listed at hosts.remove[0]" in message
+
+
+def test_removing_the_same_container_twice_says_so(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "containers:\n  remove: [dns, dns]\n"))
+    assert "containers.remove[1]: 'dns' is already listed at containers.remove[0]" in message
+
+
+def test_a_change_key_that_is_not_a_name_reads_clearly(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  change:\n    1: {cpu_cores: 2}\n"))
+    assert "hosts.change.1 (the key): Input should be a valid string" in message

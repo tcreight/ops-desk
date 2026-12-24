@@ -15,11 +15,11 @@ The result is a `Scenario`: the fixed state a Simulated lab serves.
 from __future__ import annotations
 
 import ipaddress
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import yaml
 from pydantic import (
@@ -27,8 +27,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    NonNegativeInt,
-    PositiveInt,
+    Strict,
     ValidationError,
 )
 
@@ -68,14 +67,20 @@ class _FileModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+# Strict, so `true` or `"8"` is an error rather than quietly becoming 1 or 8.
+# (Strict for the whole model would also refuse YAML lists for tuple fields.)
+type _Count = Annotated[int, Strict(), Field(gt=0)]
+type _Seed = Annotated[int, Strict(), Field(ge=0)]
+
+
 class HostAdd(_FileModel):
     """A new host. Its fqdn is derived from its name, never written."""
 
     name: str = Field(min_length=1)
     role: HostRole
     address: str
-    cpu_cores: PositiveInt
-    memory_gib: PositiveInt
+    cpu_cores: _Count
+    memory_gib: _Count
 
 
 class HostChange(_FileModel):
@@ -83,14 +88,22 @@ class HostChange(_FileModel):
 
     role: HostRole | None = None
     address: str | None = None
-    cpu_cores: PositiveInt | None = None
-    memory_gib: PositiveInt | None = None
+    cpu_cores: _Count | None = None
+    memory_gib: _Count | None = None
 
 
 class HostChanges(_FileModel):
     add: tuple[HostAdd, ...] = ()
     remove: tuple[str, ...] = ()
     change: dict[str, HostChange] = Field(default_factory=dict[str, HostChange])
+
+
+class ContainerAdd(_FileModel):
+    """A new container."""
+
+    name: str = Field(min_length=1)
+    host: str
+    service: str = Field(min_length=1)
 
 
 class ContainerChange(_FileModel):
@@ -101,7 +114,7 @@ class ContainerChange(_FileModel):
 
 
 class ContainerChanges(_FileModel):
-    add: tuple[Container, ...] = ()
+    add: tuple[ContainerAdd, ...] = ()
     remove: tuple[str, ...] = ()
     change: dict[str, ContainerChange] = Field(default_factory=dict[str, ContainerChange])
 
@@ -110,7 +123,7 @@ class ScenarioFile(_FileModel):
     """A Scenario file exactly as written, before its changes are applied."""
 
     name: str = Field(min_length=1)
-    seed: NonNegativeInt
+    seed: _Seed
     lab_clock: AwareDatetime
     hosts: HostChanges = HostChanges()
     containers: ContainerChanges = ContainerChanges()
@@ -156,10 +169,37 @@ def load_scenario(source: Path | Traversable) -> Scenario:
     return scenario
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """A SafeLoader that refuses a repeated mapping key.
+
+    Plain YAML loaders keep the last copy of a repeated key and drop the rest,
+    so a second `hosts:` block would silently erase the first (ADR-0006: fail
+    loudly). It subclasses SafeLoader, so it builds plain data and never runs code.
+    """
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Hashable, Any]:
+        seen: set[Hashable] = set()
+        for key_node, _value_node in node.value:
+            # The stub leaves construct_object's `node` untyped.
+            key = self.construct_object(key_node, deep=deep)  # pyright: ignore[reportUnknownMemberType]
+            # An unhashable key is left to the base class, which already rejects it.
+            if isinstance(key, Hashable):
+                if key in seen:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"duplicate key '{key}'",
+                        key_node.start_mark,
+                    )
+                seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def _parse_yaml(label: str, text: str) -> dict[str, Any]:
     try:
-        # safe_load only: a Scenario file is data, and yaml.load can run code.
-        data: Any = yaml.safe_load(text)
+        # Never yaml.load with a full Loader: a Scenario file is data, and the
+        # full loader can run code. _UniqueKeyLoader is a SafeLoader.
+        data: Any = yaml.load(text, Loader=_UniqueKeyLoader)
     except yaml.YAMLError as error:
         where = ""
         problem = str(error)
@@ -175,13 +215,22 @@ def _parse_yaml(label: str, text: str) -> dict[str, Any]:
 
 
 def _field_path(loc: tuple[int | str, ...]) -> str:
-    """Turn a pydantic error location into `hosts.add[0].cpu_cores`."""
+    """Turn a pydantic error location into `hosts.add[0].cpu_cores`.
+
+    Pydantic marks an error in a dict's key with a trailing "[key]" after the
+    key itself, which may be an int: render that as `hosts.change.1 (the key)`
+    rather than as a list index.
+    """
     path = ""
-    for part in loc:
-        if isinstance(part, int):
+    for index, part in enumerate(loc):
+        if part == "[key]":
+            path += " (the key)"
+            continue
+        is_dict_key = loc[index + 1 : index + 2] == ("[key]",)
+        if isinstance(part, int) and not is_dict_key:
             path += f"[{part}]"
         else:
-            path += f".{part}" if path else part
+            path += f".{part}" if path else str(part)
     return path or "(top level)"
 
 
@@ -229,8 +278,13 @@ class _Builder:
 
     def _apply_hosts(self) -> None:
         changes = self._file.hosts
+        listed: dict[str, str] = {}
         for index, name in enumerate(changes.remove):
             path = f"hosts.remove[{index}]"
+            if name in listed:
+                self.problems.append(f"{path}: '{name}' is already listed at {listed[name]}")
+                continue
+            listed[name] = path
             if self._hosts.pop(name, None) is None:
                 self.problems.append(f"{path}: no host named '{name}' in the Base rack")
             else:
@@ -267,11 +321,15 @@ class _Builder:
 
     def _apply_containers(self) -> None:
         changes = self._file.containers
+        listed: dict[str, str] = {}
         for index, name in enumerate(changes.remove):
+            path = f"containers.remove[{index}]"
+            if name in listed:
+                self.problems.append(f"{path}: '{name}' is already listed at {listed[name]}")
+                continue
+            listed[name] = path
             if self._containers.pop(name, None) is None:
-                self.problems.append(
-                    f"containers.remove[{index}]: no container named '{name}' in the Base rack"
-                )
+                self.problems.append(f"{path}: no container named '{name}' in the Base rack")
 
         for name, change in changes.change.items():
             path = f"containers.change.{name}"
@@ -290,7 +348,9 @@ class _Builder:
             if added.name in self._containers:
                 self.problems.append(f"{path}: a container named '{added.name}' already exists")
                 continue
-            self._containers[added.name] = added
+            self._containers[added.name] = Container(
+                name=added.name, host=added.host, service=added.service
+            )
             self._container_host_paths[added.name] = f"{path}.host"
 
     def _check_container_hosts(self) -> None:
