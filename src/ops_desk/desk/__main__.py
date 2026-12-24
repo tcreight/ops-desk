@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import uvicorn
 
 from ops_desk.desk.app import create_app
-from ops_desk.lab.base_rack import BASE_RACK
+from ops_desk.lab.scenario import BASE_SCENARIO, ScenarioError, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 
 
@@ -17,6 +19,8 @@ from ops_desk.lab.simulated import SimulatedLab
 class DeskArgs:
     host: str
     port: int
+    # None means the packaged base Scenario.
+    scenario: Path | None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
@@ -29,16 +33,30 @@ def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
     parser.add_argument(
         "--port", type=int, default=8000, help="port to listen on (default: %(default)s)"
     )
+    parser.add_argument(
+        "--scenario",
+        type=Path,
+        default=None,
+        help="Scenario file to serve (default: the packaged base Scenario)",
+    )
     namespace = parser.parse_args(argv)
     # argparse hands back untyped attributes; copy them into a typed record.
-    return DeskArgs(host=str(namespace.host), port=int(namespace.port))
+    scenario: Path | None = namespace.scenario
+    return DeskArgs(host=str(namespace.host), port=int(namespace.port), scenario=scenario)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
-    # The Simulated lab is the only backend (ADR-0001). Issue #4 adds a
-    # choice of Scenario; until then the Desk serves the Base rack.
-    app = create_app(SimulatedLab(BASE_RACK))
+    # Load before serving: a bad Scenario stops the Desk with the field at
+    # fault, rather than starting a Desk that can't answer.
+    try:
+        scenario = load_scenario(args.scenario or BASE_SCENARIO)
+    except ScenarioError as error:
+        sys.stderr.write(f"{error}\n")
+        raise SystemExit(2) from error
+    # The Simulated lab is the only backend (ADR-0001). The Desk serves the
+    # Scenario it was started with, and only that one.
+    app = create_app(SimulatedLab(scenario))
     uvicorn.run(app, host=args.host, port=args.port)
 
 

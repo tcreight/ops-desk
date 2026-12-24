@@ -10,7 +10,9 @@ from __future__ import annotations
 import http.client
 import json
 import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -20,6 +22,7 @@ from mcp import Client
 
 from ops_desk.desk.app import create_app
 from ops_desk.lab.base_rack import BASE_RACK
+from ops_desk.lab.scenario import BASE_SCENARIO, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 
 pytestmark = pytest.mark.anyio
@@ -38,13 +41,11 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-@pytest.fixture
-async def desk_url() -> AsyncIterator[str]:
-    """Start the Desk on the Base rack and yield its MCP endpoint."""
+@asynccontextmanager
+async def running_desk(lab: SimulatedLab) -> AsyncGenerator[str]:
+    """Run the Desk over `lab` on a free local port and yield its MCP endpoint."""
     port = _free_port()
-    config = uvicorn.Config(
-        create_app(SimulatedLab(BASE_RACK)), host="127.0.0.1", port=port, log_level="warning"
-    )
+    config = uvicorn.Config(create_app(lab), host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(server.serve)
@@ -54,6 +55,13 @@ async def desk_url() -> AsyncIterator[str]:
                 await anyio.sleep(0.02)
         yield f"http://127.0.0.1:{port}/mcp"
         server.should_exit = True
+
+
+@pytest.fixture
+async def desk_url() -> AsyncIterator[str]:
+    """The Desk on the packaged base Scenario."""
+    async with running_desk(SimulatedLab(load_scenario(BASE_SCENARIO))) as url:
+        yield url
 
 
 def _expected_hosts() -> list[dict[str, Any]]:
@@ -115,3 +123,25 @@ async def test_list_hosts_gives_the_same_answer_every_time(desk_url: str) -> Non
         first = await client.call_tool("list_hosts", {})
         second = await client.call_tool("list_hosts", {})
     assert first.structured_content == second.structured_content
+
+
+async def test_list_hosts_reflects_the_scenario_the_desk_started_on(tmp_path: Path) -> None:
+    path = tmp_path / "changed.yaml"
+    path.write_text(
+        """\
+name: changed
+seed: 1
+lab_clock: 2026-12-01T03:00:00Z
+hosts:
+  remove: [gpu-1]
+  add:
+    - {name: pve-4, role: proxmox-node, address: 198.51.100.14, cpu_cores: 8, memory_gib: 64}
+containers:
+  remove: [llm, notebooks]
+"""
+    )
+    async with running_desk(SimulatedLab(load_scenario(path))) as url, Client(url) as client:
+        result = await client.call_tool("list_hosts", {})
+    assert result.structured_content is not None
+    names = [host["name"] for host in result.structured_content["result"]]
+    assert names == ["pve-1", "pve-2", "pve-3", "nas-1", "pve-4"]

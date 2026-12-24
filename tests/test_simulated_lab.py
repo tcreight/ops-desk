@@ -2,35 +2,99 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pydantic
 import pytest
 
 from ops_desk.lab.backend import LabBackend
 from ops_desk.lab.base_rack import BASE_RACK
+from ops_desk.lab.errors import NotModeledError
+from ops_desk.lab.scenario import BASE_SCENARIO, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 
 
-def test_list_hosts_returns_the_racks_hosts() -> None:
-    assert SimulatedLab(BASE_RACK).list_hosts() == BASE_RACK.hosts
+@pytest.fixture
+def base_lab() -> SimulatedLab:
+    return SimulatedLab(load_scenario(BASE_SCENARIO))
 
 
-def test_simulated_lab_is_a_lab_backend() -> None:
+@pytest.fixture
+def smaller_lab(tmp_path: Path) -> SimulatedLab:
+    """The Base rack without its GPU box."""
+    path = tmp_path / "smaller.yaml"
+    path.write_text(
+        """\
+name: smaller
+seed: 3
+lab_clock: 2026-12-01T03:00:00Z
+hosts:
+  remove: [gpu-1]
+containers:
+  remove: [llm, notebooks]
+"""
+    )
+    return SimulatedLab(load_scenario(path))
+
+
+def test_list_hosts_returns_the_racks_hosts(base_lab: SimulatedLab) -> None:
+    assert base_lab.list_hosts() == BASE_RACK.hosts
+
+
+def test_simulated_lab_is_a_lab_backend(base_lab: SimulatedLab) -> None:
     # The annotation is the real check: pyright strict fails this file if
     # SimulatedLab stops matching the LabBackend protocol.
-    backend: LabBackend = SimulatedLab(BASE_RACK)
+    backend: LabBackend = base_lab
     assert backend.list_hosts()
 
 
-def test_returned_hosts_cannot_be_changed() -> None:
-    host = SimulatedLab(BASE_RACK).list_hosts()[0]
+def test_the_lab_keeps_its_scenarios_lab_clock(base_lab: SimulatedLab) -> None:
+    assert base_lab.lab_clock == base_lab.scenario.lab_clock
+
+
+def test_returned_hosts_cannot_be_changed(base_lab: SimulatedLab) -> None:
+    host = base_lab.list_hosts()[0]
     with pytest.raises(pydantic.ValidationError):
         host.cpu_cores = 1  # pyright: ignore[reportAttributeAccessIssue]
 
 
-def test_list_hosts_has_no_side_effects() -> None:
+def test_list_hosts_has_no_side_effects(base_lab: SimulatedLab) -> None:
     # ADR-0002: every Desk tool is read-only, so reading the Lab never changes it.
-    lab = SimulatedLab(BASE_RACK)
-    first = lab.list_hosts()
-    second = lab.list_hosts()
+    first = base_lab.list_hosts()
+    second = base_lab.list_hosts()
     assert first == second == BASE_RACK.hosts
-    assert lab.rack == BASE_RACK
+    assert base_lab.rack == BASE_RACK
+
+
+def test_get_host_returns_a_modeled_host(base_lab: SimulatedLab) -> None:
+    assert base_lab.get_host("nas-1").role == "nas"
+
+
+def test_get_container_returns_a_modeled_container(base_lab: SimulatedLab) -> None:
+    assert base_lab.get_container("dns").service == "unbound"
+
+
+# --- Failing loudly (ADR-0006) ----------------------------------------------
+
+
+def test_an_unmodeled_host_raises_a_clear_error(base_lab: SimulatedLab) -> None:
+    with pytest.raises(NotModeledError) as raised:
+        base_lab.get_host("pve-9")
+    message = str(raised.value)
+    assert "host 'pve-9' is not modeled in Scenario 'base'" in message
+    assert "gpu-1, nas-1, pve-1, pve-2, pve-3" in message
+
+
+def test_a_host_the_scenario_removed_is_not_modeled(smaller_lab: SimulatedLab) -> None:
+    with pytest.raises(NotModeledError, match="host 'gpu-1' is not modeled in Scenario 'smaller'"):
+        smaller_lab.get_host("gpu-1")
+
+
+def test_an_unmodeled_container_raises_a_clear_error(smaller_lab: SimulatedLab) -> None:
+    with pytest.raises(NotModeledError, match="container 'llm' is not modeled"):
+        smaller_lab.get_container("llm")
+
+
+def test_not_modeled_is_a_lookup_error() -> None:
+    # Callers that already handle LookupError (KeyError's parent) catch it too.
+    assert issubclass(NotModeledError, LookupError)
