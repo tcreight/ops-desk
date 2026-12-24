@@ -61,8 +61,11 @@ def test_the_desk_serves_the_scenario_it_was_started_with(
 
     # Stand in for the web app and the server: this test is about which lab
     # main() hands to the Desk, not about serving it.
+    def fake_run(app: object, **options: object) -> None:
+        pass
+
     monkeypatch.setattr(desk_main, "create_app", fake_create_app)
-    monkeypatch.setattr(desk_main.uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(desk_main.uvicorn, "run", fake_run)
     main(["--scenario", str(chosen)])
     (lab,) = served
     assert lab.scenario.name == "chosen"
