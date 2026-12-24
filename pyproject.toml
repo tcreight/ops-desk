@@ -7,7 +7,15 @@ requires-python = ">=3.14"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Tyler Creighton" }]
-dependencies = []
+dependencies = [
+    "fastapi>=0.168",
+    "mcp>=2.4,<3",
+    "uvicorn>=0.58",
+]
+
+[project.scripts]
+# `uv run desk` starts the Desk locally (see README).
+desk = "ops_desk.desk.__main__:main"
 
 [dependency-groups]
 # `uv sync` installs this group by default, so a fresh clone gets every gate.
