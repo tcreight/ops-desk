@@ -7,6 +7,8 @@ client would pass even if the mount were broken.
 
 from __future__ import annotations
 
+import http.client
+import json
 import socket
 from collections.abc import AsyncIterator
 from typing import Any
@@ -56,6 +58,32 @@ async def desk_url() -> AsyncIterator[str]:
 
 def _expected_hosts() -> list[dict[str, Any]]:
     return [host.model_dump(mode="json") for host in BASE_RACK.hosts]
+
+
+def _post_status(url: str, path: str) -> int:
+    """POST a tools/list request with no redirect following; return the status."""
+    host, port = url.removeprefix("http://").split("/")[0].split(":")
+    connection = http.client.HTTPConnection(host, int(port), timeout=5)
+    try:
+        connection.request(
+            "POST",
+            path,
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+        )
+        return connection.getresponse().status
+    finally:
+        connection.close()
+
+
+async def test_the_endpoint_answers_at_mcp_without_a_redirect(desk_url: str) -> None:
+    # Not every MCP client follows a redirect on POST, and behind a TLS proxy
+    # a redirect can point at plain http. The documented URL must answer itself.
+    status = await anyio.to_thread.run_sync(_post_status, desk_url, "/mcp")
+    assert status == 200
 
 
 async def test_the_desk_serves_exactly_list_hosts(desk_url: str) -> None:

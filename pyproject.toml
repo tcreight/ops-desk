@@ -13,6 +13,10 @@ dependencies = [
     "uvicorn>=0.58",
 ]
 
+[project.scripts]
+# `uv run desk` starts the Desk locally (see README).
+desk = "ops_desk.desk.__main__:main"
+
 [dependency-groups]
 # `uv sync` installs this group by default, so a fresh clone gets every gate.
 dev = [
