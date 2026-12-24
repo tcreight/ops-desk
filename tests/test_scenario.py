@@ -1,0 +1,333 @@
+"""Scenario files: a short YAML file of changes from the Base rack (ADR-0006)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from ops_desk.lab.base_rack import BASE_RACK
+from ops_desk.lab.scenario import BASE_SCENARIO, ScenarioError, load_scenario
+
+HEADER = """\
+name: test
+seed: 1
+lab_clock: 2026-12-01T03:00:00Z
+"""
+
+
+def write(tmp_path: Path, body: str, *, header: str = HEADER) -> Path:
+    path = tmp_path / "scenario.yaml"
+    path.write_text(header + body)
+    return path
+
+
+def error_for(path: Path) -> str:
+    with pytest.raises(ScenarioError) as raised:
+        load_scenario(path)
+    return str(raised.value)
+
+
+# --- The packaged base Scenario ---------------------------------------------
+
+
+def test_the_base_scenario_is_the_base_rack_unchanged() -> None:
+    scenario = load_scenario(BASE_SCENARIO)
+    assert scenario.name == "base"
+    assert scenario.rack == BASE_RACK
+    assert scenario.faults == ()
+
+
+def test_a_scenario_with_no_changes_is_the_base_rack(tmp_path: Path) -> None:
+    scenario = load_scenario(write(tmp_path, ""))
+    assert scenario.rack == BASE_RACK
+    assert scenario.seed == 1
+    assert scenario.lab_clock.isoformat() == "2026-12-01T03:00:00+00:00"
+
+
+# --- Schema errors name the field at fault ----------------------------------
+
+
+def test_a_wrong_type_names_the_field(tmp_path: Path) -> None:
+    message = error_for(
+        write(
+            tmp_path,
+            """\
+hosts:
+  add:
+    - {name: pve-4, role: proxmox-node, address: 198.51.100.14, cpu_cores: lots, memory_gib: 64}
+""",
+        )
+    )
+    assert "hosts.add[0].cpu_cores" in message
+
+
+def test_a_missing_field_is_named(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "", header="name: test\nlab_clock: 2026-12-01T03:00:00Z\n"))
+    assert "seed: Field required" in message
+
+
+def test_an_unknown_key_is_named_not_ignored(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  ad: []\n"))
+    assert "hosts.ad: Extra inputs are not permitted" in message
+
+
+def test_a_lab_clock_without_a_timezone_is_rejected(tmp_path: Path) -> None:
+    message = error_for(
+        write(tmp_path, "", header="name: test\nseed: 1\nlab_clock: 2026-12-01T03:00:00\n")
+    )
+    assert "lab_clock" in message
+    assert "timezone" in message
+
+
+def test_a_negative_seed_is_rejected(tmp_path: Path) -> None:
+    message = error_for(
+        write(tmp_path, "", header="name: t\nseed: -1\nlab_clock: 2026-12-01T03:00:00Z\n")
+    )
+    assert "seed" in message
+
+
+def test_invalid_yaml_reports_the_line(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts: [unclosed\n"))
+    assert "invalid YAML" in message
+    assert "line 5" in message
+
+
+def test_a_top_level_that_is_not_a_mapping_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "list.yaml"
+    path.write_text("- just\n- a list\n")
+    assert "must be a mapping" in error_for(path)
+
+
+def test_a_missing_file_is_a_scenario_error(tmp_path: Path) -> None:
+    assert "cannot read" in error_for(tmp_path / "nope.yaml")
+
+
+def test_every_error_starts_with_the_file_name(tmp_path: Path) -> None:
+    path = write(tmp_path, "hosts:\n  ad: []\n")
+    assert error_for(path).startswith(f"{path}:")
+
+
+def test_every_problem_is_listed_not_just_the_first(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  remove: [pve-9]\ncontainers:\n  remove: [x]\n"))
+    assert "hosts.remove[0]" in message
+    assert "containers.remove[0]" in message
+
+
+# --- Hosts ------------------------------------------------------------------
+
+
+def host_names(path: Path) -> list[str]:
+    return [host.name for host in load_scenario(path).rack.hosts]
+
+
+def test_a_scenario_can_add_a_host(tmp_path: Path) -> None:
+    scenario = load_scenario(
+        write(
+            tmp_path,
+            """\
+hosts:
+  add:
+    - {name: pve-4, role: proxmox-node, address: 198.51.100.14, cpu_cores: 8, memory_gib: 64}
+""",
+        )
+    )
+    added = scenario.rack.hosts[-1]
+    assert added.name == "pve-4"
+    # The fqdn is derived, never written, so no Scenario can bring in a real domain.
+    assert added.fqdn == "pve-4.base.example"
+    assert scenario.rack.hosts[:-1] == BASE_RACK.hosts
+
+
+def test_a_scenario_can_remove_a_host_after_its_containers(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        "hosts:\n  remove: [gpu-1]\ncontainers:\n  remove: [llm, notebooks]\n",
+    )
+    assert host_names(path) == ["pve-1", "pve-2", "pve-3", "nas-1"]
+
+
+def test_a_scenario_can_change_one_field_of_a_host(tmp_path: Path) -> None:
+    scenario = load_scenario(write(tmp_path, "hosts:\n  change:\n    pve-2: {memory_gib: 64}\n"))
+    (before,) = (host for host in BASE_RACK.hosts if host.name == "pve-2")
+    (after,) = (host for host in scenario.rack.hosts if host.name == "pve-2")
+    assert after == before.model_copy(update={"memory_gib": 64})
+
+
+def test_a_change_is_validated_like_a_new_host(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  change:\n    pve-2: {role: toaster}\n"))
+    assert "hosts.change.pve-2.role" in message
+
+
+def test_a_change_cannot_rename(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  change:\n    pve-2: {name: pve-9}\n"))
+    assert "hosts.change.pve-2.name" in message
+
+
+def test_removing_an_unknown_host_is_an_error(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  remove: [pve-9]\n"))
+    assert "hosts.remove[0]: no host named 'pve-9'" in message
+
+
+def test_changing_an_unknown_host_is_an_error(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  change:\n    pve-9: {cpu_cores: 2}\n"))
+    assert "hosts.change.pve-9: no host named 'pve-9'" in message
+
+
+def test_adding_a_host_that_exists_is_an_error(tmp_path: Path) -> None:
+    message = error_for(
+        write(
+            tmp_path,
+            """\
+hosts:
+  add:
+    - {name: pve-1, role: proxmox-node, address: 198.51.100.14, cpu_cores: 8, memory_gib: 64}
+""",
+        )
+    )
+    assert "hosts.add[0]: a host named 'pve-1' already exists" in message
+
+
+def test_removing_a_host_that_still_runs_containers_names_them(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  remove: [gpu-1]\n"))
+    assert "hosts.remove[0]" in message
+    assert "llm, notebooks" in message
+
+
+@pytest.mark.parametrize("address", ["192.0.2.14", "not-an-address"])
+def test_an_address_outside_the_documentation_range_is_rejected(
+    tmp_path: Path, address: str
+) -> None:
+    # ADR-0001: every Scenario stays fictional, so no real address can get in.
+    message = error_for(write(tmp_path, f"hosts:\n  change:\n    pve-2: {{address: {address}}}\n"))
+    assert "hosts.change.pve-2.address" in message
+    assert "198.51.100.0/24" in message
+
+
+def test_a_duplicate_address_is_rejected(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "hosts:\n  change:\n    pve-2: {address: 198.51.100.11}\n"))
+    assert "hosts.change.pve-2.address" in message
+    assert "already used by pve-1" in message
+
+
+# --- Containers -------------------------------------------------------------
+
+
+def container_hosts(path: Path) -> dict[str, str]:
+    return {c.name: c.host for c in load_scenario(path).rack.containers}
+
+
+def test_a_scenario_can_add_a_container(tmp_path: Path) -> None:
+    path = write(
+        tmp_path, "containers:\n  add:\n    - {name: vault, host: pve-3, service: openbao}\n"
+    )
+    assert container_hosts(path)["vault"] == "pve-3"
+
+
+def test_a_scenario_can_remove_a_container(tmp_path: Path) -> None:
+    path = write(tmp_path, "containers:\n  remove: [media]\n")
+    assert "media" not in container_hosts(path)
+
+
+def test_a_scenario_can_move_a_container_to_another_host(tmp_path: Path) -> None:
+    path = write(tmp_path, "containers:\n  change:\n    media: {host: pve-2}\n")
+    assert container_hosts(path)["media"] == "pve-2"
+
+
+def test_a_container_can_move_to_a_host_the_scenario_adds(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        """\
+hosts:
+  add:
+    - {name: pve-4, role: proxmox-node, address: 198.51.100.14, cpu_cores: 8, memory_gib: 64}
+containers:
+  change:
+    media: {host: pve-4}
+""",
+    )
+    assert container_hosts(path)["media"] == "pve-4"
+
+
+def test_a_container_on_a_missing_host_is_an_error(tmp_path: Path) -> None:
+    message = error_for(
+        write(tmp_path, "containers:\n  add:\n    - {name: vault, host: pve-9, service: openbao}\n")
+    )
+    assert "containers.add[0].host: no host named 'pve-9'" in message
+
+
+def test_removing_an_unknown_container_is_an_error(tmp_path: Path) -> None:
+    message = error_for(write(tmp_path, "containers:\n  remove: [nope]\n"))
+    assert "containers.remove[0]: no container named 'nope'" in message
+
+
+def test_adding_a_container_that_exists_is_an_error(tmp_path: Path) -> None:
+    message = error_for(
+        write(tmp_path, "containers:\n  add:\n    - {name: dns, host: pve-2, service: unbound}\n")
+    )
+    assert "containers.add[0]: a container named 'dns' already exists" in message
+
+
+# --- Faults and Incidents ---------------------------------------------------
+
+
+def test_no_faults_is_valid(tmp_path: Path) -> None:
+    assert load_scenario(write(tmp_path, "faults: []\n")).faults == ()
+
+
+def test_a_fault_of_an_unknown_type_is_rejected(tmp_path: Path) -> None:
+    # No Fault type exists yet (#5), so every Fault fails loudly rather than
+    # sitting in a Scenario with nothing generating its symptoms (ADR-0006).
+    message = error_for(write(tmp_path, "faults:\n  - {type: failing-disk, target: nas-1}\n"))
+    assert "faults[0].type: unknown Fault type 'failing-disk'" in message
+
+
+def test_an_incident_is_loaded(tmp_path: Path) -> None:
+    scenario = load_scenario(
+        write(
+            tmp_path,
+            """\
+incidents:
+  - {id: INC-1, summary: pve-2 memory pressure, fired_at: 2026-12-01T02:55:00Z, subject: pve-2}
+  - {id: INC-2, summary: "why is the media server slow?", fired_at: 2026-12-01T03:00:00Z}
+""",
+        )
+    )
+    first, free_form = scenario.incidents
+    assert (first.id, first.subject) == ("INC-1", "pve-2")
+    assert free_form.subject is None
+
+
+def test_an_incident_after_the_lab_clock_is_rejected(tmp_path: Path) -> None:
+    message = error_for(
+        write(
+            tmp_path,
+            "incidents:\n  - {id: INC-1, summary: s, fired_at: 2026-12-01T03:00:01Z}\n",
+        )
+    )
+    assert "incidents[0].fired_at" in message
+    assert "after the Lab clock" in message
+
+
+def test_an_incident_on_something_not_in_the_lab_is_rejected(tmp_path: Path) -> None:
+    message = error_for(
+        write(
+            tmp_path,
+            "incidents:\n  - {id: INC-1, summary: s, fired_at: 2026-12-01T02:00:00Z, subject: pve-9}\n",
+        )
+    )
+    assert "incidents[0].subject: no host or container named 'pve-9'" in message
+
+
+def test_incident_ids_are_unique(tmp_path: Path) -> None:
+    message = error_for(
+        write(
+            tmp_path,
+            """\
+incidents:
+  - {id: INC-1, summary: a, fired_at: 2026-12-01T02:00:00Z}
+  - {id: INC-1, summary: b, fired_at: 2026-12-01T02:00:00Z}
+""",
+        )
+    )
+    assert "incidents[1].id: duplicate Incident id 'INC-1'" in message
