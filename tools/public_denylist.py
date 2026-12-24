@@ -22,8 +22,9 @@ file named by the environment variable must exist, so a typo there can't turn
 the guard off.
 
 Files are scanned even when they are not valid UTF-8: a lenient UTF-8 decode
-always, plus a UTF-16 decode when the file starts with a UTF-16 byte-order
-mark. Only a file that vanished is skipped; any other read error fails.
+always, plus the same with NUL bytes removed, which exposes ASCII text in
+UTF-16 and UTF-32. Only a file that vanished is skipped; any other read error
+fails.
 
 The output names the file, line and pattern, not the matching text, so the
 hook does not echo the lab detail into terminal logs.
@@ -83,13 +84,14 @@ def decodings(data: bytes) -> list[str]:
     """Every reading of `data` worth scanning.
 
     errors="replace" keeps the ASCII a hostname or address is made of, even
-    when other bytes are not UTF-8. A UTF-16 file is mostly NUL bytes to a
-    UTF-8 reader, so a byte-order mark adds a UTF-16 reading too. Both are
-    kept, because b"\\xff\\xfe" may also be plain junk before ASCII text.
+    when other bytes are not UTF-8. In UTF-16 and UTF-32 (with or without a
+    byte-order mark) each ASCII character is padded with NUL bytes, so a file
+    with NULs in it is also read with them removed. Non-ASCII text in those
+    encodings is not recovered; real-rack details are ASCII.
     """
     texts = [data.decode("utf-8", errors="replace")]
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        texts.append(data.decode("utf-16", errors="replace"))
+    if b"\0" in data:
+        texts.append(data.replace(b"\0", b"").decode("utf-8", errors="replace"))
     return texts
 
 

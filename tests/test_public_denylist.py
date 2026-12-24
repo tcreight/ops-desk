@@ -84,6 +84,9 @@ def test_main_passes_clean_and_vanished_files(denylist: Path, tmp_path: Path) ->
         b"caf\xe9 at example-lab.invalid\n",  # Latin-1: not valid UTF-8
         b"\xff\xfe\x00 example-lab.invalid",  # stray non-UTF-8 bytes
         "host example-lab.invalid\n".encode("utf-16"),  # BOM + NUL-padded text
+        "host example-lab.invalid\n".encode("utf-16-le"),  # no BOM
+        "host example-lab.invalid\n".encode("utf-16-be"),  # no BOM, big-endian
+        "host example-lab.invalid\n".encode("utf-32"),  # BOM, four bytes a char
     ],
 )
 def test_main_still_scans_files_that_are_not_utf8(
