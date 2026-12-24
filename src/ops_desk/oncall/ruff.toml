@@ -1,0 +1,23 @@
+# ADR-0004: the On-call agent reaches the Lab only over MCP. Ruff uses the
+# closest config file, so this applies to the oncall package alone; it extends
+# the project config so every other setting still comes from pyproject.toml.
+# tests/test_import_boundary.py proves both bans fire.
+extend = "../../../pyproject.toml"
+
+[lint.flake8-tidy-imports]
+# Relative imports are banned outright here, so `from .. import desk` can't
+# slip past the absolute-name bans below.
+ban-relative-imports = "all"
+
+[lint.flake8-tidy-imports.banned-api]
+"ops_desk.desk".msg = "The On-call agent must not import the Desk; reach it over MCP (ADR-0004)."
+"ops_desk.lab".msg = "The On-call agent must not import the Simulated lab; reach it over MCP (ADR-0004)."
+# A module name passed as a string gets past the bans above, so the usual
+# dynamic import function is banned here outright.
+#
+# Known limits, accepted because this guards against accidental coupling, not
+# a deliberate bypass (code review covers that): ruff can't see a call to the
+# bare builtin `__import__`, importlib's lower-level loaders, or an indirect
+# import through a shared module. Revisit if a shared module appears; at that
+# point import-linter can check the whole import graph.
+"importlib.import_module".msg = "No dynamic imports in the On-call agent: they can bypass the ADR-0004 boundary."
