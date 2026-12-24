@@ -60,11 +60,36 @@ def test_oncall_may_not_import_desk_or_lab(template: str, target: str) -> None:
     assert "ADR-0004" in result.stdout
 
 
-@pytest.mark.parametrize("source", ["from .. import desk\n", "from ..lab import thing\n"])
-def test_oncall_may_not_reach_siblings_by_relative_import(source: str) -> None:
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from .. import desk\n",
+        "from ..lab import thing\n",
+        # Same-package relative imports are banned too. Ruff's default only
+        # bans parent-relative ones, so this probe proves `"all"` is in force.
+        "from . import sibling\n",
+    ],
+)
+def test_oncall_may_not_use_relative_imports(source: str) -> None:
     result = ruff_check(source, ONCALL_PROBE)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "TID252" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import importlib\nimportlib.import_module('ops_desk.desk')\n",
+        "from importlib import import_module\n",
+    ],
+)
+def test_oncall_may_not_import_dynamically(source: str) -> None:
+    # A module name in a string is invisible to the absolute-name bans, so
+    # importlib.import_module is banned in oncall outright. Its known limits
+    # are listed in src/ops_desk/oncall/ruff.toml.
+    result = ruff_check(source, ONCALL_PROBE)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "TID251" in result.stdout
 
 
 def test_oncall_may_import_its_own_package() -> None:
