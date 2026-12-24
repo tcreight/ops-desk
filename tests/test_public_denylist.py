@@ -72,23 +72,54 @@ def test_main_refuses_a_matching_file_without_echoing_it(
     assert "example-lab" not in err  # names the pattern, never the lab string
 
 
-def test_main_passes_clean_and_binary_files(denylist: Path, tmp_path: Path) -> None:
+def test_main_passes_clean_and_vanished_files(denylist: Path, tmp_path: Path) -> None:
     clean = tmp_path / "clean.py"
     clean.write_text("x = 1\n")
-    binary = tmp_path / "blob.bin"
-    binary.write_bytes(b"\xff\xfe\x00example-lab.invalid")
-    assert main([str(clean), str(binary), str(tmp_path / "gone.txt")]) == 0
+    assert main([str(clean), str(tmp_path / "gone.txt")]) == 0
 
 
-def test_main_skips_when_no_denylist_exists(
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"caf\xe9 at example-lab.invalid\n",  # Latin-1: not valid UTF-8
+        b"\xff\xfe\x00 example-lab.invalid",  # stray non-UTF-8 bytes
+        "host example-lab.invalid\n".encode("utf-16"),  # BOM + NUL-padded text
+    ],
+)
+def test_main_still_scans_files_that_are_not_utf8(
+    denylist: Path, tmp_path: Path, payload: bytes
+) -> None:
+    # Skipping undecodable files would let a non-UTF-8 file carry a real
+    # rack detail straight past the guard.
+    odd = tmp_path / "odd.txt"
+    odd.write_bytes(payload)
+    assert main([str(odd)]) == 1
+
+
+def test_main_fails_on_an_unreadable_path(denylist: Path, tmp_path: Path) -> None:
+    # A directory stands in for any read error other than "file is gone".
+    assert main([str(tmp_path)]) == 1
+
+
+def test_main_skips_when_the_default_denylist_is_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # CI has no copy of the denylist, so a missing file must pass, loudly.
-    monkeypatch.setenv(ENV_VAR, str(tmp_path / "missing"))
+    # CI has no copy of the denylist, so a missing default file must pass, loudly.
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     leaky = tmp_path / "leaky.md"
     leaky.write_text("example-lab.invalid\n")
     assert main([str(leaky)]) == 0
     assert "skipped" in capsys.readouterr().err
+
+
+def test_main_fails_when_the_env_var_names_a_missing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Setting the variable says "check against this list"; a typo in it must
+    # not quietly turn the guard off.
+    monkeypatch.setenv(ENV_VAR, str(tmp_path / "missing"))
+    assert main([]) == 1
 
 
 def test_main_fails_on_a_broken_denylist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

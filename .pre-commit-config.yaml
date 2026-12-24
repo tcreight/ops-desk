@@ -1,0 +1,32 @@
+# Install once per clone: `uv run pre-commit install`.
+# That installs both hook types below; commit-msg runs the public-denylist
+# guard on commit messages too.
+default_install_hook_types: [pre-commit, commit-msg]
+# Hooks without their own `stages` run at pre-commit only.
+default_stages: [pre-commit]
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    # Keep in step with GITLEAKS_VERSION in .github/workflows/ci.yml.
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    # Keep in step with the ruff version in uv.lock.
+    rev: v0.17.8
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+  - repo: local
+    hooks:
+      # Refuses the real rack's details. The denylist lives outside the repo
+      # (~/.config/ops-desk/public-denylist); see tools/public_denylist.py.
+      # Runs with the project's interpreter, since the script uses 3.14 syntax.
+      - id: public-denylist
+        name: public denylist (no real-rack details)
+        entry: uv run --frozen python tools/public_denylist.py
+        language: system
+        stages: [pre-commit, commit-msg]
+        # Show the hook's output even when it passes, so a "skipped" (no
+        # denylist file on this machine) is never silent.
+        verbose: true

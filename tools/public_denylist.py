@@ -16,8 +16,14 @@ Run by pre-commit at two stages:
   changes first, so their contents are what will be committed);
 - ``commit-msg``: pre-commit passes the commit message file.
 
-No denylist file means nothing to check: a fresh clone without the owner's
-list passes, and the hook says it was skipped.
+No denylist file at the default path means nothing to check: a fresh clone
+without the owner's list (and CI) passes, and the hook says it was skipped. A
+file named by the environment variable must exist, so a typo there can't turn
+the guard off.
+
+Files are scanned even when they are not valid UTF-8: a lenient UTF-8 decode
+always, plus a UTF-16 decode when the file starts with a UTF-16 byte-order
+mark. Only a file that vanished is skipped; any other read error fails.
 
 The output names the file, line and pattern, not the matching text, so the
 hook does not echo the lab detail into terminal logs.
@@ -73,10 +79,27 @@ def denylist_path() -> Path:
     return Path(os.environ.get(ENV_VAR) or DEFAULT_DENYLIST).expanduser()
 
 
+def decodings(data: bytes) -> list[str]:
+    """Every reading of `data` worth scanning.
+
+    errors="replace" keeps the ASCII a hostname or address is made of, even
+    when other bytes are not UTF-8. A UTF-16 file is mostly NUL bytes to a
+    UTF-8 reader, so a byte-order mark adds a UTF-16 reading too. Both are
+    kept, because b"\\xff\\xfe" may also be plain junk before ASCII text.
+    """
+    texts = [data.decode("utf-8", errors="replace")]
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        texts.append(data.decode("utf-16", errors="replace"))
+    return texts
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     files = list(sys.argv[1:] if argv is None else argv)
     path = denylist_path()
     if not path.is_file():
+        if os.environ.get(ENV_VAR):
+            print(f"public-denylist: {ENV_VAR} names {path}, which is not a file.", file=sys.stderr)
+            return 1
         print(f"public-denylist: {path} not found; skipped.", file=sys.stderr)
         return 0
     try:
@@ -87,10 +110,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     found = False
     for name in files:
         try:
-            text = Path(name).read_text(encoding="utf-8")
-        except UnicodeDecodeError, OSError:
-            continue  # binary or vanished file: nothing textual to leak
-        for match in find_matches(text, patterns):
+            data = Path(name).read_bytes()
+        except FileNotFoundError:
+            continue  # vanished file: nothing to leak
+        except OSError as e:
+            # Failing closed: a file the guard can't read is a file it can't clear.
+            print(f"public-denylist: cannot read {name}: {e.strerror}", file=sys.stderr)
+            found = True
+            continue
+        matches: set[Match] = set()
+        for text in decodings(data):
+            matches.update(find_matches(text, patterns))
+        for match in sorted(matches, key=lambda m: (m.line, m.pattern_index)):
             found = True
             print(
                 f"public-denylist: {name}:{match.line} matches denylist pattern "
