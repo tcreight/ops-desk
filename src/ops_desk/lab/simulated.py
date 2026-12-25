@@ -1,24 +1,58 @@
-"""The Simulated lab: a Lab whose state comes entirely from a rack definition.
-
-For now it serves a rack as given. Issue #4 builds the rack from a Scenario.
-"""
+"""The Simulated lab: a Lab whose state comes entirely from a Scenario (ADR-0001)."""
 
 from __future__ import annotations
 
-from ops_desk.lab.models import Host, Rack
+from datetime import datetime
+
+from ops_desk.lab.errors import NotModeledError
+from ops_desk.lab.models import Container, Host, Rack
+from ops_desk.lab.scenario import Scenario
 
 
 class SimulatedLab:
-    """A `LabBackend` that reads a frozen `Rack`."""
+    """A `LabBackend` that serves one frozen Scenario.
 
-    def __init__(self, rack: Rack) -> None:
-        self._rack = rack
+    It fails loudly: asking for anything the Scenario doesn't model raises
+    `NotModeledError`, never an empty or made-up value (ADR-0006).
+    """
+
+    def __init__(self, scenario: Scenario) -> None:
+        self._scenario = scenario
+
+    @property
+    def scenario(self) -> Scenario:
+        return self._scenario
 
     @property
     def rack(self) -> Rack:
-        return self._rack
+        return self._scenario.rack
+
+    @property
+    def lab_clock(self) -> datetime:
+        """The Scenario's fixed "now" (ADR-0003)."""
+        return self._scenario.lab_clock
 
     def list_hosts(self) -> tuple[Host, ...]:
         # The rack and its hosts are frozen, so handing out the tuple itself
         # is safe: no caller can change the Lab through it.
-        return self._rack.hosts
+        return self.rack.hosts
+
+    def get_host(self, name: str) -> Host:
+        """The host called `name`. Raises `NotModeledError` if the Scenario has none."""
+        for host in self.rack.hosts:
+            if host.name == name:
+                return host
+        raise self._not_modeled("host", name, [host.name for host in self.rack.hosts])
+
+    def get_container(self, name: str) -> Container:
+        """The container called `name`. Raises `NotModeledError` if the Scenario has none."""
+        for container in self.rack.containers:
+            if container.name == name:
+                return container
+        raise self._not_modeled("container", name, [c.name for c in self.rack.containers])
+
+    def _not_modeled(self, kind: str, name: str, modeled: list[str]) -> NotModeledError:
+        return NotModeledError(
+            f"{kind} '{name}' is not modeled in Scenario '{self._scenario.name}'; "
+            f"modeled {kind}s: {', '.join(sorted(modeled))}"
+        )

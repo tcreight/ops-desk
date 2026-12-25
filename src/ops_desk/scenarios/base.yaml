@@ -1,0 +1,6 @@
+# The Base rack exactly as it is: no changes, no Faults and no Incidents.
+# Every other Scenario is written as changes from this rack (ADR-0006).
+# `scenario render` output for this file is committed as base.render.json.
+name: base
+seed: 0
+lab_clock: 2026-12-01T03:00:00Z

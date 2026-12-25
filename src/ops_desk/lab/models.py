@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 type HostRole = Literal["proxmox-node", "nas", "gpu-box"]
 
@@ -41,3 +41,23 @@ class Rack(_Frozen):
 
     hosts: tuple[Host, ...]
     containers: tuple[Container, ...]
+
+
+class Fault(_Frozen):
+    """A root cause planted in a Scenario. Only the grader sees it, never a Desk tool."""
+
+    type: str
+    target: str
+
+
+class Incident(_Frozen):
+    """A symptom that starts an Investigation.
+
+    `subject` is the host or container the alert is about. It is None for a
+    free-form question, which is an Incident with no alert.
+    """
+
+    id: str
+    summary: str
+    fired_at: AwareDatetime
+    subject: str | None = None

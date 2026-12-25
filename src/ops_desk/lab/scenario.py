@@ -1,0 +1,427 @@
+"""Scenario files: a short YAML file of changes from the Base rack (ADR-0006).
+
+A Scenario file declares only what differs from the Base rack, plus its seed,
+its Lab clock (ADR-0003), its Faults and its Incidents. Loading one runs two
+stages, and both report every problem with the field at fault:
+
+1. Shape: `ScenarioFile` checks types, required fields and unknown keys.
+2. Meaning: applying the changes to the Base rack checks that every name it
+   refers to exists, that nothing is left orphaned, and that every address
+   stays fictional (ADR-0001).
+
+The result is a `Scenario`: the fixed state a Simulated lab serves.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+from collections.abc import Hashable, Sequence
+from importlib.resources import files
+from importlib.resources.abc import Traversable
+from pathlib import Path
+from typing import Annotated, Any
+
+import yaml
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    Strict,
+    ValidationError,
+)
+
+from ops_desk.lab.base_rack import ADDRESS_RANGE, BASE_RACK, fqdn_for
+from ops_desk.lab.models import Container, Fault, Host, HostRole, Incident, Rack
+
+# The packaged Scenarios ship inside the package, so an installed Desk (and its
+# Docker image) finds them without a separate copy step.
+SCENARIOS: Traversable = files("ops_desk") / "scenarios"
+BASE_SCENARIO: Traversable = SCENARIOS / "base.yaml"
+
+# The Fault types a Scenario may name. Empty until the first Fault type (#5):
+# a Fault that nothing generates symptoms for must fail loudly, not sit
+# silently in a Scenario (ADR-0006).
+KNOWN_FAULT_TYPES: frozenset[str] = frozenset()
+
+
+class ScenarioError(ValueError):
+    """A Scenario file that can't be loaded. Lists every problem, each with its field."""
+
+    def __init__(self, source: str, problems: Sequence[str]) -> None:
+        self.source = source
+        self.problems = tuple(problems)
+        if len(self.problems) == 1:
+            message = f"{source}: {self.problems[0]}"
+        else:
+            listed = "\n".join(f"  {problem}" for problem in self.problems)
+            message = f"{source}: {len(self.problems)} problems\n{listed}"
+        super().__init__(message)
+
+
+# --- Stage 1: the file's shape ----------------------------------------------
+
+
+class _FileModel(BaseModel):
+    # extra="forbid": a misspelt key is an error, never silently ignored.
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+# Strict, so `true` or `"8"` is an error rather than quietly becoming 1 or 8.
+# (Strict for the whole model would also refuse YAML lists for tuple fields.)
+type _Count = Annotated[int, Strict(), Field(gt=0)]
+type _Seed = Annotated[int, Strict(), Field(ge=0)]
+
+
+class HostAdd(_FileModel):
+    """A new host. Its fqdn is derived from its name, never written."""
+
+    name: str = Field(min_length=1)
+    role: HostRole
+    address: str
+    cpu_cores: _Count
+    memory_gib: _Count
+
+
+class HostChange(_FileModel):
+    """New values for some of a host's fields. No `name`: a rename is a remove plus an add."""
+
+    role: HostRole | None = None
+    address: str | None = None
+    cpu_cores: _Count | None = None
+    memory_gib: _Count | None = None
+
+
+class HostChanges(_FileModel):
+    add: tuple[HostAdd, ...] = ()
+    remove: tuple[str, ...] = ()
+    change: dict[str, HostChange] = Field(default_factory=dict[str, HostChange])
+
+
+class ContainerAdd(_FileModel):
+    """A new container."""
+
+    name: str = Field(min_length=1)
+    host: str
+    service: str = Field(min_length=1)
+
+
+class ContainerChange(_FileModel):
+    """New values for some of a container's fields. No `name`, as for hosts."""
+
+    host: str | None = None
+    service: str | None = None
+
+
+class ContainerChanges(_FileModel):
+    add: tuple[ContainerAdd, ...] = ()
+    remove: tuple[str, ...] = ()
+    change: dict[str, ContainerChange] = Field(default_factory=dict[str, ContainerChange])
+
+
+class ScenarioFile(_FileModel):
+    """A Scenario file exactly as written, before its changes are applied."""
+
+    name: str = Field(min_length=1)
+    seed: _Seed
+    lab_clock: AwareDatetime
+    hosts: HostChanges = HostChanges()
+    containers: ContainerChanges = ContainerChanges()
+    faults: tuple[Fault, ...] = ()
+    incidents: tuple[Incident, ...] = ()
+
+
+# --- The result -------------------------------------------------------------
+
+
+class Scenario(BaseModel):
+    """A fixed, reproducible state of a Simulated lab, built from a Scenario file."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    seed: int
+    lab_clock: AwareDatetime
+    rack: Rack
+    faults: tuple[Fault, ...]
+    incidents: tuple[Incident, ...]
+
+
+def load_scenario(source: Path | Traversable) -> Scenario:
+    """Read, validate and build the Scenario in `source`. Raises `ScenarioError`."""
+    label = str(source)
+    try:
+        text = source.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ScenarioError(label, [f"cannot read the file: {error.strerror or error}"]) from error
+
+    data = _parse_yaml(label, text)
+    try:
+        scenario_file = ScenarioFile.model_validate(data)
+    except ValidationError as error:
+        problems = [f"{_field_path(e['loc'])}: {e['msg']}" for e in error.errors()]
+        raise ScenarioError(label, problems) from error
+
+    builder = _Builder(scenario_file)
+    scenario = builder.build()
+    if builder.problems:
+        raise ScenarioError(label, builder.problems)
+    return scenario
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """A SafeLoader that refuses a repeated mapping key.
+
+    Plain YAML loaders keep the last copy of a repeated key and drop the rest,
+    so a second `hosts:` block would silently erase the first (ADR-0006: fail
+    loudly). It subclasses SafeLoader, so it builds plain data and never runs code.
+    """
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Hashable, Any]:
+        seen: set[Hashable] = set()
+        for key_node, _value_node in node.value:
+            # The stub leaves construct_object's `node` untyped.
+            key = self.construct_object(key_node, deep=deep)  # pyright: ignore[reportUnknownMemberType]
+            # An unhashable key is left to the base class, which already rejects it.
+            if isinstance(key, Hashable):
+                if key in seen:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"duplicate key '{key}'",
+                        key_node.start_mark,
+                    )
+                seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def _parse_yaml(label: str, text: str) -> dict[str, Any]:
+    try:
+        # Never yaml.load with a full Loader: a Scenario file is data, and the
+        # full loader can run code. _UniqueKeyLoader is a SafeLoader.
+        data: Any = yaml.load(text, Loader=_UniqueKeyLoader)
+    except yaml.YAMLError as error:
+        where = ""
+        problem = str(error)
+        if isinstance(error, yaml.MarkedYAMLError):
+            if error.problem_mark is not None:
+                mark = error.problem_mark
+                where = f" at line {mark.line + 1}, column {mark.column + 1}"
+            problem = error.problem or problem
+        raise ScenarioError(label, [f"invalid YAML{where}: {problem}"]) from error
+    if not isinstance(data, dict):
+        raise ScenarioError(label, ["the top level must be a mapping of Scenario fields"])
+    return data  # pyright: ignore[reportUnknownVariableType]
+
+
+def _field_path(loc: tuple[int | str, ...]) -> str:
+    """Turn a pydantic error location into `hosts.add[0].cpu_cores`.
+
+    Pydantic marks an error in a dict's key with a trailing "[key]" after the
+    key itself, which may be an int: render that as `hosts.change.1 (the key)`
+    rather than as a list index.
+    """
+    path = ""
+    for index, part in enumerate(loc):
+        if part == "[key]":
+            path += " (the key)"
+            continue
+        is_dict_key = loc[index + 1 : index + 2] == ("[key]",)
+        if isinstance(part, int) and not is_dict_key:
+            path += f"[{part}]"
+        else:
+            path += f".{part}" if path else str(part)
+    return path or "(top level)"
+
+
+# --- Stage 2: applying the changes to the Base rack -------------------------
+
+
+class _Builder:
+    """Applies a Scenario file's changes to the Base rack, collecting every problem.
+
+    Order: hosts first (remove, change, add), then containers (remove, change,
+    add), so a container can move onto a host the same Scenario adds. Checks
+    that span both, such as orphaned containers and addresses, run last.
+    """
+
+    def __init__(self, scenario_file: ScenarioFile) -> None:
+        self._file = scenario_file
+        self.problems: list[str] = []
+        # Dicts keep insertion order: Base rack order, changes in place,
+        # additions appended in file order.
+        self._hosts: dict[str, Host] = {host.name: host for host in BASE_RACK.hosts}
+        self._containers: dict[str, Container] = {c.name: c for c in BASE_RACK.containers}
+        # Where each new or changed value came from, so a later check can name
+        # the field that caused it.
+        self._address_paths: dict[str, str] = {}
+        self._container_host_paths: dict[str, str] = {}
+        self._removed_host_paths: dict[str, str] = {}
+
+    def build(self) -> Scenario:
+        self._apply_hosts()
+        self._apply_containers()
+        self._check_container_hosts()
+        self._check_addresses()
+        self._check_faults()
+        self._check_incidents()
+        return Scenario(
+            name=self._file.name,
+            seed=self._file.seed,
+            lab_clock=self._file.lab_clock,
+            rack=Rack(
+                hosts=tuple(self._hosts.values()), containers=tuple(self._containers.values())
+            ),
+            faults=self._file.faults,
+            incidents=self._file.incidents,
+        )
+
+    def _apply_hosts(self) -> None:
+        changes = self._file.hosts
+        listed: dict[str, str] = {}
+        for index, name in enumerate(changes.remove):
+            path = f"hosts.remove[{index}]"
+            if name in listed:
+                self.problems.append(f"{path}: '{name}' is already listed at {listed[name]}")
+                continue
+            listed[name] = path
+            if self._hosts.pop(name, None) is None:
+                self.problems.append(f"{path}: no host named '{name}' in the Base rack")
+            else:
+                self._removed_host_paths[name] = path
+
+        for name, change in changes.change.items():
+            path = f"hosts.change.{name}"
+            old = self._hosts.get(name)
+            if old is None:
+                self.problems.append(f"{path}: no host named '{name}' to change")
+                continue
+            # model_validate, not model_copy(update=...): model_copy skips
+            # validation, and a changed host must pass the same rules as a new one.
+            self._hosts[name] = Host.model_validate(
+                old.model_dump() | change.model_dump(exclude_none=True)
+            )
+            if change.address is not None:
+                self._address_paths[name] = f"{path}.address"
+
+        for index, added in enumerate(changes.add):
+            path = f"hosts.add[{index}]"
+            if added.name in self._hosts:
+                self.problems.append(f"{path}: a host named '{added.name}' already exists")
+                continue
+            self._hosts[added.name] = Host(
+                name=added.name,
+                fqdn=fqdn_for(added.name),
+                role=added.role,
+                address=added.address,
+                cpu_cores=added.cpu_cores,
+                memory_gib=added.memory_gib,
+            )
+            self._address_paths[added.name] = f"{path}.address"
+
+    def _apply_containers(self) -> None:
+        changes = self._file.containers
+        listed: dict[str, str] = {}
+        for index, name in enumerate(changes.remove):
+            path = f"containers.remove[{index}]"
+            if name in listed:
+                self.problems.append(f"{path}: '{name}' is already listed at {listed[name]}")
+                continue
+            listed[name] = path
+            if self._containers.pop(name, None) is None:
+                self.problems.append(f"{path}: no container named '{name}' in the Base rack")
+
+        for name, change in changes.change.items():
+            path = f"containers.change.{name}"
+            old = self._containers.get(name)
+            if old is None:
+                self.problems.append(f"{path}: no container named '{name}' to change")
+                continue
+            self._containers[name] = Container.model_validate(
+                old.model_dump() | change.model_dump(exclude_none=True)
+            )
+            if change.host is not None:
+                self._container_host_paths[name] = f"{path}.host"
+
+        for index, added in enumerate(changes.add):
+            path = f"containers.add[{index}]"
+            if added.name in self._containers:
+                self.problems.append(f"{path}: a container named '{added.name}' already exists")
+                continue
+            self._containers[added.name] = Container(
+                name=added.name, host=added.host, service=added.service
+            )
+            self._container_host_paths[added.name] = f"{path}.host"
+
+    def _check_container_hosts(self) -> None:
+        # A Base rack container left on a removed host: report it at the
+        # removal, which is the line the author needs to fix.
+        orphans: dict[str, list[str]] = {}
+        for container in self._containers.values():
+            if container.host in self._hosts:
+                continue
+            path = self._container_host_paths.get(container.name)
+            if path is not None:
+                self.problems.append(f"{path}: no host named '{container.host}'")
+            else:
+                orphans.setdefault(container.host, []).append(container.name)
+        for host, names in orphans.items():
+            self.problems.append(
+                f"{self._removed_host_paths[host]}: host '{host}' still runs containers "
+                f"{', '.join(names)}; remove them or move them to another host too"
+            )
+
+    def _check_addresses(self) -> None:
+        # Unchanged Base rack addresses are valid by construction; only new or
+        # changed ones are checked, each against everything already claimed.
+        claimed = {
+            host.address: host.name
+            for host in self._hosts.values()
+            if host.name not in self._address_paths
+        }
+        for name, path in self._address_paths.items():
+            address = self._hosts[name].address
+            try:
+                in_range = ipaddress.ip_address(address) in ADDRESS_RANGE
+            except ValueError:
+                in_range = False
+            if not in_range:
+                self.problems.append(
+                    f"{path}: '{address}' is not an address in {ADDRESS_RANGE}; "
+                    "every Scenario uses documentation addresses only (ADR-0001)"
+                )
+            elif address in claimed:
+                self.problems.append(f"{path}: '{address}' is already used by {claimed[address]}")
+            else:
+                claimed[address] = name
+
+    def _check_faults(self) -> None:
+        known = ", ".join(sorted(KNOWN_FAULT_TYPES)) or "none"
+        for index, fault in enumerate(self._file.faults):
+            if fault.type not in KNOWN_FAULT_TYPES:
+                self.problems.append(
+                    f"faults[{index}].type: unknown Fault type '{fault.type}'; known types: {known}"
+                )
+
+    def _check_incidents(self) -> None:
+        seen: set[str] = set()
+        lab_clock = self._file.lab_clock
+        for index, incident in enumerate(self._file.incidents):
+            path = f"incidents[{index}]"
+            if incident.id in seen:
+                self.problems.append(f"{path}.id: duplicate Incident id '{incident.id}'")
+            seen.add(incident.id)
+            if incident.fired_at > lab_clock:
+                self.problems.append(
+                    f"{path}.fired_at: {incident.fired_at.isoformat()} is after the Lab clock "
+                    f"({lab_clock.isoformat()}); an Incident has already fired (ADR-0003)"
+                )
+            subject = incident.subject
+            if (
+                subject is not None
+                and subject not in self._hosts
+                and subject not in self._containers
+            ):
+                self.problems.append(
+                    f"{path}.subject: no host or container named '{subject}' in this Scenario"
+                )

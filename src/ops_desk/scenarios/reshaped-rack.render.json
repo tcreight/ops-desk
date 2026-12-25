@@ -1,0 +1,136 @@
+{
+  "containers": [
+    {
+      "host": "pve-1",
+      "name": "reverse-proxy",
+      "service": "caddy"
+    },
+    {
+      "host": "pve-1",
+      "name": "dns",
+      "service": "unbound"
+    },
+    {
+      "host": "pve-1",
+      "name": "auth",
+      "service": "authentik"
+    },
+    {
+      "host": "pve-1",
+      "name": "git",
+      "service": "forgejo"
+    },
+    {
+      "host": "pve-1",
+      "name": "ci-runner",
+      "service": "forgejo-runner"
+    },
+    {
+      "host": "pve-2",
+      "name": "metrics",
+      "service": "prometheus"
+    },
+    {
+      "host": "pve-2",
+      "name": "dashboards",
+      "service": "grafana"
+    },
+    {
+      "host": "pve-2",
+      "name": "logs",
+      "service": "loki"
+    },
+    {
+      "host": "pve-2",
+      "name": "alerts",
+      "service": "alertmanager"
+    },
+    {
+      "host": "pve-3",
+      "name": "database",
+      "service": "postgres"
+    },
+    {
+      "host": "pve-3",
+      "name": "cache",
+      "service": "redis"
+    },
+    {
+      "host": "pve-4",
+      "name": "media",
+      "service": "jellyfin"
+    },
+    {
+      "host": "pve-3",
+      "name": "backups",
+      "service": "restic-server"
+    },
+    {
+      "host": "pve-4",
+      "name": "secrets",
+      "service": "openbao"
+    }
+  ],
+  "faults": [],
+  "hosts": [
+    {
+      "address": "198.51.100.11",
+      "cpu_cores": 16,
+      "fqdn": "pve-1.base.example",
+      "memory_gib": 128,
+      "name": "pve-1",
+      "role": "proxmox-node"
+    },
+    {
+      "address": "198.51.100.12",
+      "cpu_cores": 16,
+      "fqdn": "pve-2.base.example",
+      "memory_gib": 64,
+      "name": "pve-2",
+      "role": "proxmox-node"
+    },
+    {
+      "address": "198.51.100.13",
+      "cpu_cores": 16,
+      "fqdn": "pve-3.base.example",
+      "memory_gib": 128,
+      "name": "pve-3",
+      "role": "proxmox-node"
+    },
+    {
+      "address": "198.51.100.21",
+      "cpu_cores": 4,
+      "fqdn": "nas-1.base.example",
+      "memory_gib": 32,
+      "name": "nas-1",
+      "role": "nas"
+    },
+    {
+      "address": "198.51.100.14",
+      "cpu_cores": 16,
+      "fqdn": "pve-4.base.example",
+      "memory_gib": 128,
+      "name": "pve-4",
+      "role": "proxmox-node"
+    }
+  ],
+  "incidents": [
+    {
+      "fired_at": "2026-12-01T02:55:00Z",
+      "id": "INC-1",
+      "subject": "pve-2",
+      "summary": "pve-2 memory pressure"
+    },
+    {
+      "fired_at": "2026-12-01T03:00:00Z",
+      "id": "INC-2",
+      "subject": null,
+      "summary": "why is the media server slow?"
+    }
+  ],
+  "scenario": {
+    "lab_clock": "2026-12-01T03:00:00Z",
+    "name": "reshaped-rack",
+    "seed": 7
+  }
+}

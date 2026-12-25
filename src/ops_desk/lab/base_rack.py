@@ -9,15 +9,25 @@ The containers are declared here for later tickets. No Desk tool reads them yet.
 
 from __future__ import annotations
 
+import ipaddress
+
 from ops_desk.lab.models import Container, Host, HostRole, Rack
 
 _DOMAIN = "base.example"
+
+# TEST-NET-2 (RFC 5737). Every host address in every Scenario must be inside it.
+ADDRESS_RANGE = ipaddress.ip_network("198.51.100.0/24")
+
+
+def fqdn_for(name: str) -> str:
+    """A host's fqdn. Always derived, so no Scenario can bring in a real domain."""
+    return f"{name}.{_DOMAIN}"
 
 
 def _host(name: str, role: HostRole, last_octet: int, cpu_cores: int, memory_gib: int) -> Host:
     return Host(
         name=name,
-        fqdn=f"{name}.{_DOMAIN}",
+        fqdn=fqdn_for(name),
         role=role,
         address=f"198.51.100.{last_octet}",
         cpu_cores=cpu_cores,
