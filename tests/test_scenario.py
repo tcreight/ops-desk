@@ -319,7 +319,7 @@ def test_a_failing_disk_needs_a_host_in_the_scenario(tmp_path: Path, target: str
 def test_the_same_fault_twice_is_rejected(tmp_path: Path) -> None:
     fault = "  - {type: failing-disk, target: nas-1}\n"
     message = error_for(write(tmp_path, f"faults:\n{fault}{fault}"))
-    assert "faults[1]: 'nas-1' already has a failing-disk Fault" in message
+    assert "faults[1]: 'nas-1' already has a Fault of type failing-disk" in message
 
 
 HOST_DNS = (

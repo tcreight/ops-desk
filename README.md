@@ -121,7 +121,7 @@ To switch to another account, first log out of the old one in the browser: clear
 
 Without a person there, as in CI, put an access token in `ONCALL_DESK_TOKEN`. The agent doesn't store it, and refuses to send it to any Desk but the one it was issued for. It can't renew it either, and AuthKit's access tokens last five minutes by default.
 
-If a login stops working during an Investigation, the Investigation ends without a Finding, but its record is still printed.
+If a login stops working during an Investigation, or the Desk starts to refuse requests, the Investigation ends without a Finding, but its record is still printed.
 
 ### Sample output
 
@@ -237,7 +237,7 @@ These steps follow the WorkOS docs and haven't been tried yet. Two things the do
 
 7. When that has deployed, run the command from step 4 again. It should end in a Finding.
 
-To shut someone out, set `DESK_ALLOWED_USERS` again without their id and run `gh workflow run CI --ref main`. They are shut out once that run has deployed, not before.
+To shut someone out, set `DESK_ALLOWED_USERS` again without their id and run `gh workflow run CI --ref main`. If they were the only user, set it to `nobody-yet`: with an empty list the deploy fails, and the Desk already running still lets them in. They are shut out once that run has deployed, not before.
 
 ### Size and cost
 

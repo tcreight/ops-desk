@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import stat
 import sys
 import threading
@@ -13,12 +14,14 @@ from urllib.parse import parse_qsl, urlsplit
 import anyio
 import httpx2
 import pytest
+from mcp.server.auth.provider import AccessToken
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
-from ops_desk.desk.access_tokens import AuthKitTokenVerifier
+from ops_desk.desk.access_tokens import AnswerRefusals, AuthKitTokenVerifier, RefusedError
 from ops_desk.lab.scenario import SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 from ops_desk.oncall import cli
@@ -489,6 +492,46 @@ async def test_an_environment_token_that_runs_out_keeps_the_record(
     assert_no_secret_in(captured.out + captured.err, issuer)
 
 
+@pytest.mark.parametrize("refusal", ["not allowed", "no scope", "keys", "a proxy"])
+async def test_a_desk_that_starts_refusing_ends_the_investigation(
+    refusal: str,
+    desk: tuple[str, FakeIssuer],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Going on would mean a Finding on partial evidence.
+    url, issuer = desk
+
+    async def refuse(self: AuthKitTokenVerifier, token: str) -> AccessToken:
+        if refusal == "not allowed":
+            raise RefusedError(403, "user_allowed is not on this Desk's allowlist.")
+        if refusal == "keys":
+            raise RefusedError(503, "The Desk can't check tokens at the moment.")
+        return AccessToken(token="", client_id="client_test", scopes=[], resource=url)
+
+    async def bad_gateway(
+        self: AuthKitTokenVerifier, scope: Scope, receive: Receive, send: Send
+    ) -> None:
+        await Response("<h1>Bad gateway</h1>", status_code=502)(scope, receive, send)
+
+    def start_refusing() -> None:
+        if refusal == "a proxy":
+            monkeypatch.setattr(AnswerRefusals, "__call__", bad_gateway)
+        else:
+            monkeypatch.setattr(AuthKitTokenVerifier, "verify_token", refuse)
+
+    model = BeforeSecondTurn(SAMPLE_SCRIPT)
+    model.happens = start_refusing
+    use_script(monkeypatch, model)
+    monkeypatch.setenv(TOKEN_VARIABLE, issuer.token())
+    assert await oncall("--desk", url) == 1
+    output = capsys.readouterr().out
+    assert "No Finding: the " in output
+    assert f"the Desk at {url}" in output
+    # get_incident, the first turn's three calls and the one that was refused.
+    assert "Tool calls:    5" in output
+
+
 # --- Where logins are kept ----------------------------------------------------------------
 
 
@@ -497,6 +540,58 @@ def test_a_relative_state_directory_is_ignored() -> None:
     default = Path.home() / ".local" / "state" / "ops-desk"
     assert login_directory({"XDG_STATE_HOME": "state"}) == default
     assert login_directory({}) == default
+
+
+def test_no_test_can_reach_the_real_home() -> None:
+    pwd = pytest.importorskip("pwd")
+    real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert Path.home() != real_home
+    assert not login_directory({}).is_relative_to(real_home / ".local")
+
+
+def prepared_store(directory: Path, *files: str) -> None:
+    directory.mkdir(parents=True)
+    for name in files:
+        (directory / name).touch()
+        (directory / name).chmod(0o644)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_a_link_in_the_login_directory_leaves_its_target_alone(tmp_path: Path) -> None:
+    prepared_store(tmp_path / "elsewhere", "shared")
+    target = tmp_path / "elsewhere" / "shared"
+    directory = tmp_path / "state" / "ops-desk"
+    prepared_store(directory)
+    (directory / "link").symlink_to(target)
+    desk_login(
+        {"XDG_STATE_HOME": str(tmp_path / "state")}, "https://desk.example/mcp", may_ask=True
+    )
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_one_file_that_cannot_be_closed_off_does_not_lose_the_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "state" / "ops-desk"
+    prepared_store(directory, "a", "stubborn", "z")
+    chmod = Path.chmod
+
+    def refuse_one(path: Path, mode: int) -> None:
+        if path.name == "stubborn":
+            raise PermissionError(1, "Operation not permitted")
+        chmod(path, mode)
+
+    monkeypatch.setattr(Path, "chmod", refuse_one)
+    login = desk_login(
+        {"XDG_STATE_HOME": str(tmp_path / "state")}, "https://desk.example/mcp", may_ask=True
+    )
+    # It says where the login is kept only if it is kept.
+    assert str(directory) in login.after_refusal()
+    # The files after it were still seen to, and nobody else can reach any of them.
+    modes = {file.name: stat.S_IMODE(file.stat().st_mode) for file in directory.iterdir()}
+    assert modes == {"a": 0o600, "stubborn": 0o644, "z": 0o600}
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
 async def test_without_a_place_to_keep_it_the_login_lasts_one_run(
