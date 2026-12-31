@@ -15,6 +15,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from ops_desk.desk.strict_server import StrictMCPServer
 from ops_desk.lab.backend import LabBackend
 from ops_desk.lab.errors import NotModeledError
 from ops_desk.lab.models import Container, Gpu, Host
@@ -44,7 +45,7 @@ def _lookup_errors_reach_the_client() -> Generator[None]:
 
 def build_mcp_server(lab: LabBackend) -> MCPServer:
     """Build the Desk's MCP server, with every tool reading from `lab`."""
-    server = MCPServer(
+    server = StrictMCPServer(
         name="ops-desk",
         instructions="Read-only tools for investigating Incidents in a Lab.",
     )

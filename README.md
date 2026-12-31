@@ -39,7 +39,7 @@ Every tool is read-only (ADR-0002):
 | `get_container` | `name` | one container |
 | `get_gpu_status` | `host` | every GPU in that host: its readings and its limits |
 
-Asking for a host or container the Scenario doesn't model, or for the GPUs of a host that has none, is a tool error that lists the names that would work. It is never an empty result.
+Asking for a host or container the Scenario doesn't model, or for the GPUs of a host that has none, is a tool error that lists the names that would work. It is never an empty result. So is an argument the tool doesn't have.
 
 ## Scenarios
 
@@ -64,7 +64,7 @@ incidents:
   - {id: INC-1, summary: pve-2 memory pressure, fired_at: 2026-12-01T02:55:00Z, subject: pve-2}
 ```
 
-Host addresses must be in 198.51.100.0/24, and an fqdn is always `<name>.base.example`, so every Scenario stays fictional. A malformed file stops with the file name and the field at fault, for example `lab.yaml: hosts.add[0].cpu_cores: Input should be a valid integer`.
+Host addresses must be in 198.51.100.0/24, and an fqdn is always `<name>.base.example`, so every Scenario stays fictional. A Scenario can't add or change GPUs yet, so a host it adds has none, even a `gpu-box`. A malformed file stops with the file name and the field at fault, for example `lab.yaml: hosts.add[0].cpu_cores: Input should be a valid integer`.
 
 ```bash
 uv run scenario render my-lab.yaml   # print the generated state as sorted JSON

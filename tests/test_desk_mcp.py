@@ -22,6 +22,7 @@ from mcp import Client
 
 from ops_desk.desk.app import create_app
 from ops_desk.lab.base_rack import BASE_RACK
+from ops_desk.lab.models import Host
 from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 
@@ -312,3 +313,32 @@ async def test_a_removed_hosts_gpu_and_containers_are_unknown() -> None:
         assert "hosts with a GPU: none" in await _error_text(
             url, "get_gpu_status", {"host": "pve-1"}
         )
+
+
+async def test_every_tool_refuses_an_undeclared_argument(desk_url: str) -> None:
+    # The SDK would drop it, and the caller would think a filter had worked.
+    # Every tool is covered by listing them, so a new tool can't be missed.
+    async with Client(desk_url) as client:
+        tools = (await client.list_tools()).tools
+    assert tools
+    for tool in tools:
+        assert tool.input_schema["additionalProperties"] is False, tool.name
+        message = await _error_text(desk_url, tool.name, {"no_such_argument": "x"})
+        assert f"{tool.name} has no argument 'no_such_argument'" in message
+
+
+async def test_an_undeclared_argument_is_refused_beside_a_valid_one(desk_url: str) -> None:
+    message = await _error_text(desk_url, "get_container", {"name": "llm", "host": "nas-1"})
+    assert message.endswith("get_container has no argument 'host'; its arguments: name")
+
+
+async def test_an_unexpected_error_keeps_its_text_from_the_client() -> None:
+    # Only the Lab's own lookup errors are meant for the client. A crash could
+    # carry internal details.
+    class CrashingLab(SimulatedLab):
+        def get_host(self, name: str) -> Host:
+            raise RuntimeError("internal detail")
+
+    async with running_desk(CrashingLab(load_scenario(BASE_SCENARIO))) as url:
+        message = await _error_text(url, "get_host", {"name": "pve-1"})
+    assert "internal detail" not in message
