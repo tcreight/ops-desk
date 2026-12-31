@@ -119,7 +119,7 @@ incidents:
 
 Host addresses must be in 198.51.100.0/24, and an fqdn is always `<name>.base.example`, so every Scenario stays fictional. A Scenario can't add or change GPUs yet, so a host it adds has none, even a `gpu-box`. A malformed file stops with the file name and the field at fault, for example `lab.yaml: hosts.add[0].cpu_cores: Input should be a valid integer`.
 
-When a Scenario loads, every host and container gets 24 hours of healthy metrics and logs, generated from the seed. A host with a GPU gets GPU metrics too. Each host and container also logs one harmless warning, such as a held-back package, whether or not there is a Fault, so a warning alone proves nothing. Each Fault then adds its own symptoms. The Fault types are in `src/ops_desk/lab/fault_types/`:
+When a Scenario loads, every host and container gets 24 hours of healthy metrics and logs, generated from the seed. A host with a GPU gets GPU metrics too. Hosts and containers also log harmless warnings and errors (`background_logs.py`), such as a held-back package. They are the same with or without a Fault, and how many varies, so no log source, level or line count proves a Fault by itself. Each Fault then adds its own symptoms. The Fault types are in `src/ops_desk/lab/fault_types/`:
 
 | Fault type | Target | Symptoms |
 | --- | --- | --- |
@@ -128,7 +128,7 @@ When a Scenario loads, every host and container gets 24 hours of healthy metrics
 
 A Scenario with no Faults can still have an Incident: a false alarm. The packaged `false-alarm` Scenario alerts on three old reallocated sectors on `nas-1`, which a healthy disk may have.
 
-To add a Fault type, implement `FaultType` (`interface.py`) and list it in `KNOWN_FAULT_TYPES`. For symptoms that worsen up to the Lab clock, use the shared `Decline` (`decline.py`). No Desk tool ever shows a Fault, its type or the Scenario's name, because only the grader may know them. Keep them out of symptom text too. An Incident whose id or summary names a Fault type, in any spelling, is refused when the Scenario loads: describe the symptom instead.
+To add a Fault type, implement `FaultType` (`interface.py`) and list it in `KNOWN_FAULT_TYPES`. For symptoms that worsen up to the Lab clock, use the shared `Decline` (`decline.py`). No Desk tool ever shows a Fault, its type or the Scenario's name, because only the grader may know them. Keep them out of symptom text too. A Scenario that names a Fault type in an Incident's id or summary, or in a new host, container or service name, is refused when it loads. In an Incident, describe the symptom instead.
 
 ```bash
 uv run scenario render my-lab.yaml   # print the generated state as sorted JSON

@@ -3,10 +3,11 @@
 # healthy history generated from this seed gives nas-1 three old reallocated
 # sectors and every other disk at most one, so an alert on three picks out nas-1.
 # The count never moves, no sector is pending and latency is normal. It fires at
-# 02:57:30 because that is when smartd runs its one check of the day on nas-1.
-# The package manager's warning five minutes earlier has nothing to do with it.
+# 01:48:36 because that is when smartd runs its one check of the day on nas-1.
+# The other warnings and errors on nas-1, one of them just before the alert, are
+# harmless and have nothing to do with the disk.
 name: false-alarm
-seed: 3606
+seed: 294892
 lab_clock: 2026-12-01T03:00:00Z
 incidents:
-  - {id: INC-1, summary: nas-1 disk has 3 reallocated sectors, fired_at: 2026-12-01T02:57:30Z, subject: nas-1}
+  - {id: INC-1, summary: nas-1 disk has 3 reallocated sectors, fired_at: 2026-12-01T01:48:36Z, subject: nas-1}

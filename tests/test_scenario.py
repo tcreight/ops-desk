@@ -468,6 +468,10 @@ def incident(**fields: str) -> str:
         ("failing\u200bdisk", "failing-disk"),
         ("is a throttled GPU the cause?", "throttled-gpu"),
         ("ThrottledGpu", "throttled-gpu"),
+        ("FailingDiskFault", "failing-disk"),
+        ("failingdiskfault", "failing-disk"),
+        # Full-width letters, which a client may show like plain ones.
+        ("\uff46\uff41\uff49\uff4c\uff49\uff4e\uff47 disk", "failing-disk"),
     ],
 )
 def test_an_incident_cannot_name_a_fault_type(
@@ -485,6 +489,13 @@ def test_an_incident_cannot_name_a_fault_type(
         "gpu-1 GPU clock below 2000 MHz",
         "nas-1 disk has 3 reallocated sectors",
         "nightly backup failing, disk latency high",
+        "backup failing - disk latency high",
+        "backup failing (disk latency high)",
+        "backup failing \u2014 disk full?",
+        "backup failing\u2014disk full?",
+        "jobs failing\ndisk latency high",
+        "PXE failing diskless boot",
+        "PXE FAILING DISKLESS BOOT",
         "is the disk in pve-3 failing?",
         "why is the media server slow?",
     ],
@@ -492,6 +503,30 @@ def test_an_incident_cannot_name_a_fault_type(
 def test_an_incident_can_describe_a_symptom_or_ask_a_question(tmp_path: Path, summary: str) -> None:
     (loaded,) = load_scenario(write(tmp_path, incident(summary=summary))).incidents
     assert loaded.summary == summary
+
+
+@pytest.mark.parametrize(
+    ("body", "path"),
+    [
+        (HOST_DNS.replace("dns", "failing-disk"), "hosts.add[0].name"),
+        (
+            "containers: {add: [{name: throttled_gpu, host: nas-1, service: x}]}\n",
+            "containers.add[0].name",
+        ),
+        (
+            "containers: {add: [{name: x, host: nas-1, service: FailingDisk}]}\n",
+            "containers.add[0].service",
+        ),
+        (
+            "containers: {change: {dns: {service: throttled-gpu}}}\n",
+            "containers.change.dns.service",
+        ),
+    ],
+)
+def test_no_name_or_service_can_name_a_fault_type(tmp_path: Path, body: str, path: str) -> None:
+    # list_hosts and list_containers serve them, so they leak like a summary does.
+    file = write(tmp_path, body)
+    assert error_for(file).startswith(f"{file}: {path}: names the Fault type")
 
 
 # --- Review round 1 ---------------------------------------------------------

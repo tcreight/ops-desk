@@ -240,25 +240,33 @@ def _field_path(loc: tuple[int | str, ...]) -> str:
     return path or "(top level)"
 
 
+# What may stand between two words of one name: spaces, or a single mark such as
+# a hyphen, slash or zero-width space. A line break, bracket, dash with spaces
+# around it, or sentence punctuation starts a new clause instead.
+_JOINER = r"(?:[^\S\r\n]+|[^\w\s,;!?()\[\]{}\u2014]|_)?"
+# The end of a word, or the next hump of CamelCase as in `FailingDiskFault`.
+_WORD_END = r"(?:(?![^\W\d_])|(?<=[a-z])(?=[A-Z]))"
+
+
 def _named_fault_type(text: str) -> str | None:
     """The Fault type that `text` names in any spelling, or None.
 
-    Case and separators don't count, so `failing-disk`, "Failing Disk" and
-    `FailingDisk` are all the same name. Punctuation followed by a space ends a
-    clause rather than separating a name, so "backup failing, disk latency
-    high" is still a symptom.
+    `failing-disk`, "Failing Disks" and `FailingDisk` all name one. Symptom
+    wording doesn't: "backup failing - disk latency high" is two clauses, and
+    "failing diskless boot" has another word. This catches slips, not an author
+    set on getting past it.
     """
-    # NFKC turns lookalikes such as full-width letters into the plain ones.
-    clauses = re.split(r"[,;:.!?]\s", unicodedata.normalize("NFKC", text))
-    squashed = [_letters_and_digits(clause) for clause in clauses]
+    # NFKC turns full-width letters and other compatibility forms into plain ones.
+    plain = unicodedata.normalize("NFKC", text)
     for name in KNOWN_FAULT_TYPES:
-        if any(_letters_and_digits(name) in clause for clause in squashed):
+        words = [re.escape(word) for word in name.split("-")]
+        # Run together, no ordinary word contains the name, so it counts anywhere.
+        if re.search("".join(words), plain, re.IGNORECASE):
+            return name
+        spaced = f"(?<![^\\W\\d_])(?i:{_JOINER.join(words)}s?){_WORD_END}"
+        if re.search(spaced, plain):
             return name
     return None
-
-
-def _letters_and_digits(text: str) -> str:
-    return "".join(character for character in text.casefold() if character.isalnum())
 
 
 # --- Stage 2: applying the changes to the Base rack -------------------------
@@ -293,6 +301,7 @@ class _Builder:
         self._apply_containers()
         self._check_container_hosts()
         self._check_shared_names()
+        self._check_no_text_names_a_fault_type()
         self._check_addresses()
         rack = Rack(
             hosts=tuple(self._hosts.values()),
@@ -425,6 +434,27 @@ class _Builder:
                 path = self._added_host_name_paths[name]
                 self.problems.append(f"{path}: '{name}' is also the name of a container")
 
+    def _check_no_text_names_a_fault_type(self) -> None:
+        # The Desk's tools serve all of this text to the On-call agent, and only
+        # the grader may know the Fault.
+        texts: list[tuple[str, str]] = []
+        for index, host in enumerate(self._file.hosts.add):
+            texts.append((f"hosts.add[{index}].name", host.name))
+        for name, change in self._file.containers.change.items():
+            texts.append((f"containers.change.{name}.service", change.service or ""))
+        for index, container in enumerate(self._file.containers.add):
+            texts.append((f"containers.add[{index}].name", container.name))
+            texts.append((f"containers.add[{index}].service", container.service))
+        for index, incident in enumerate(self._file.incidents):
+            texts.append((f"incidents[{index}].id", incident.id))
+            texts.append((f"incidents[{index}].summary", incident.summary))
+        for path, text in texts:
+            fault_type = _named_fault_type(text)
+            if fault_type is not None:
+                self.problems.append(
+                    f"{path}: names the Fault type '{fault_type}', which gives the answer away"
+                )
+
     def _check_addresses(self) -> None:
         # Unchanged Base rack addresses are valid by construction; only new or
         # changed ones are checked, each against everything already claimed.
@@ -493,15 +523,6 @@ class _Builder:
                     f"{path}.fired_at: {incident.fired_at.isoformat()} is before the history "
                     f"begins ({history_start.isoformat()}), so no tool could look at that moment"
                 )
-            # get_incident serves both of these to the On-call agent, and only
-            # the grader may know the Fault.
-            for field, text in (("id", incident.id), ("summary", incident.summary)):
-                named = _named_fault_type(text)
-                if named is not None:
-                    self.problems.append(
-                        f"{path}.{field}: names the Fault type '{named}', which gives the "
-                        "answer away; describe the symptom instead"
-                    )
             subject = incident.subject
             if (
                 subject is not None
