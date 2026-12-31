@@ -18,6 +18,7 @@ from ops_desk.lab.models import Rack
 from ops_desk.lab.scenario import Scenario
 from ops_desk.lab.telemetry import (
     CONTAINER_METRICS,
+    GPU_METRICS,
     HISTORY_LENGTH,
     HOST_METRICS,
     SAMPLE_INTERVAL,
@@ -73,6 +74,10 @@ class History:
             subject=subject, metric=metric, unit=spec.unit, start=start, end=end, points=points
         )
 
+    def latest(self, subject: str, metric: str) -> float:
+        """The sample at the Lab clock."""
+        return self.metrics[SeriesKey(subject, metric)][-1]
+
     def search_logs(
         self, subject: str | None, text: str | None, start: datetime | None, end: datetime | None
     ) -> LogSearchResult:
@@ -125,8 +130,7 @@ def generate_history(scenario: Scenario) -> History:
     """Generate the whole history. The same Scenario always gives the same one."""
     rack = scenario.rack
     timeline = Timeline.ending_at(scenario.lab_clock)
-    specs: dict[str, Mapping[str, MetricSpec]] = {host.name: HOST_METRICS for host in rack.hosts}
-    specs |= {container.name: CONTAINER_METRICS for container in rack.containers}
+    specs = _specs_for(rack)
 
     metrics = dict(_healthy_metrics(scenario.seed, timeline, specs))
     logs = list(_routine_logs(scenario.seed, timeline, rack))
@@ -147,6 +151,24 @@ def generate_history(scenario: Scenario) -> History:
     # The sort is stable, so lines from the same second keep their generated order.
     logs.sort(key=lambda line: line.at)
     return History(timeline=timeline, specs=specs, metrics=metrics, logs=tuple(logs))
+
+
+def _specs_for(rack: Rack) -> dict[str, Mapping[str, MetricSpec]]:
+    """Which metrics each host and container has.
+
+    Only the rack decides. It never sees the Faults, so which metrics exist
+    can't give one away.
+    """
+    with_gpu = [gpu.host for gpu in rack.gpus]
+    for host in with_gpu:
+        if with_gpu.count(host) > 1:
+            # Two GPUs would share one series, and so always read the same.
+            raise ValueError(f"more than one GPU in '{host}'; GPU metrics are named per host")
+    specs: dict[str, Mapping[str, MetricSpec]] = {
+        host.name: {**HOST_METRICS, **GPU_METRICS} if host.name in with_gpu else HOST_METRICS
+        for host in rack.hosts
+    }
+    return specs | {container.name: CONTAINER_METRICS for container in rack.containers}
 
 
 def _rng(seed: int, *parts: str) -> random.Random:

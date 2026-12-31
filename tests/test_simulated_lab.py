@@ -79,7 +79,10 @@ def test_list_containers_returns_the_racks_containers(base_lab: SimulatedLab) ->
 
 
 def test_get_gpu_status_returns_the_hosts_gpus(base_lab: SimulatedLab) -> None:
-    assert base_lab.get_gpu_status("gpu-1") == BASE_RACK.gpus
+    (status,) = base_lab.get_gpu_status("gpu-1")
+    (gpu,) = BASE_RACK.gpus
+    # The hardware comes from the rack; the readings come from the history.
+    assert status.model_dump(include=set(type(gpu).model_fields)) == gpu.model_dump()
 
 
 # --- Failing loudly (ADR-0006) ----------------------------------------------

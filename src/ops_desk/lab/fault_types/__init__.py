@@ -6,8 +6,9 @@ from collections.abc import Mapping
 
 from ops_desk.lab.fault_types.failing_disk import FailingDisk
 from ops_desk.lab.fault_types.interface import FaultSite, FaultType, Symptoms
+from ops_desk.lab.fault_types.throttled_gpu import ThrottledGpu
 
-_ALL: tuple[FaultType, ...] = (FailingDisk(),)
+_ALL: tuple[FaultType, ...] = (FailingDisk(), ThrottledGpu())
 
 # By name. A Fault that nothing generates symptoms for must fail loudly, so a
 # Scenario may only name a type listed here.

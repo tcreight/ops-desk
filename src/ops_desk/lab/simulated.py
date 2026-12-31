@@ -6,7 +6,7 @@ from datetime import datetime
 
 from ops_desk.lab.errors import NotModeledError
 from ops_desk.lab.history import History, generate_history
-from ops_desk.lab.models import Container, Gpu, Host, Incident, Rack
+from ops_desk.lab.models import Container, GpuStatus, Host, Incident, Rack
 from ops_desk.lab.scenario import Scenario
 from ops_desk.lab.telemetry import LogSearchResult, MetricSeries
 
@@ -61,10 +61,27 @@ class SimulatedLab:
                 return container
         raise self._not_modeled("container", name, [c.name for c in self.rack.containers])
 
-    def get_gpu_status(self, host: str) -> tuple[Gpu, ...]:
+    def list_gpu_statuses(self) -> tuple[GpuStatus, ...]:
+        """Every GPU in the Lab, with its readings taken from the end of the history.
+
+        The history is the only place readings live, so this and
+        `get_metric_series` can't disagree.
+        """
+        return tuple(
+            GpuStatus(
+                **gpu.model_dump(),
+                temperature_c=int(self._history.latest(gpu.host, "gpu_temperature_c")),
+                clock_mhz=int(self._history.latest(gpu.host, "gpu_clock_mhz")),
+                utilization_percent=int(self._history.latest(gpu.host, "gpu_utilization_percent")),
+                memory_used_gib=int(self._history.latest(gpu.host, "gpu_memory_used_gib")),
+            )
+            for gpu in self.rack.gpus
+        )
+
+    def get_gpu_status(self, host: str) -> tuple[GpuStatus, ...]:
         """The GPUs in `host`. Raises `NotModeledError` if it has none, or isn't modeled."""
         self.get_host(host)  # An unknown host is its own error, raised here.
-        gpus = tuple(gpu for gpu in self.rack.gpus if gpu.host == host)
+        gpus = tuple(gpu for gpu in self.list_gpu_statuses() if gpu.host == host)
         if not gpus:
             with_gpu = ", ".join(sorted({gpu.host for gpu in self.rack.gpus})) or "none"
             raise NotModeledError(
