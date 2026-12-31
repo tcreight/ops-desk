@@ -138,7 +138,9 @@ def test_render_does_not_depend_on_hash_randomization(changed: Path) -> None:
     assert first == render_file(changed)
 
 
-@pytest.mark.parametrize("name", ["throttled-gpu", "false-alarm"])
+@pytest.mark.parametrize(
+    "name", ["throttled-gpu", "false-alarm", "oom-looping-container", "filling-nas-volume"]
+)
 def test_a_packaged_scenario_renders_the_same_in_every_process(name: str) -> None:
     path = str(SCENARIOS / f"{name}.yaml")
     committed = (SCENARIOS / f"{name}.render.json").read_text()

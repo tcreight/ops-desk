@@ -100,7 +100,8 @@ class MetricSpec:
     """A metric and its healthy behaviour.
 
     Each subject settles at its own level between `low` and `high`, and every
-    sample stays within `jitter` of that level.
+    sample stays within `jitter` of that level. With `growth`, the level itself
+    rises steadily by up to that much over the whole history.
     """
 
     unit: str
@@ -108,6 +109,7 @@ class MetricSpec:
     high: float
     jitter: float
     decimals: int = 1
+    growth: float = 0
 
 
 # Every host has every host metric, and likewise for containers. If a metric
@@ -121,6 +123,11 @@ HOST_METRICS: Mapping[str, MetricSpec] = {
     # A few old, stable reallocations are normal on a healthy disk.
     "disk_reallocated_sectors": MetricSpec("sectors", low=0, high=3, jitter=0, decimals=0),
     "disk_pending_sectors": MetricSpec("sectors", low=0, high=0, jitter=0, decimals=0),
+    # The average since the last sample, like a rate over a counter.
+    "disk_write_mib_per_s": MetricSpec("mebibytes per second", low=2, high=12, jitter=1.5),
+    # The host's data volume. It fills up a little every day and has no jitter,
+    # because used space never falls unless something is deleted.
+    "volume_usage_percent": MetricSpec("percent", low=55, high=75, jitter=0, growth=0.4),
 }
 # Whole numbers, because get_gpu_status serves the last sample of each as its
 # readings. A healthy GPU stays well inside the limits in base_rack.py.
@@ -132,6 +139,9 @@ GPU_METRICS: Mapping[str, MetricSpec] = {
 }
 CONTAINER_METRICS: Mapping[str, MetricSpec] = {
     "cpu_usage_percent": MetricSpec("percent", low=3, high=20, jitter=2),
+    # Percent of the container's own memory limit, not of its host's memory.
     "memory_usage_percent": MetricSpec("percent", low=20, high=55, jitter=3),
     "io_wait_percent": MetricSpec("percent", low=0.5, high=2, jitter=0.4),
+    # How often it was restarted since it was created. A few old ones are normal.
+    "restart_count": MetricSpec("restarts", low=0, high=3, jitter=0, decimals=0),
 }

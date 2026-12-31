@@ -8,6 +8,8 @@ no log source, level or number of lines may appear only where a Fault does:
   same level. That includes the kernel's errors and smartd's warnings.
 - How many harmless lines a host or container logs varies, with no upper limit:
   most log a few, and a few repeat one message all day.
+- Every host runs a small job on a timer, and how often varies with no upper
+  limit either. So a job that runs all day, or many `info` lines, proves nothing.
 
 What gives a real symptom away is what it says, and that it gets worse.
 """
@@ -24,12 +26,21 @@ from ops_desk.lab.telemetry import HISTORY_LENGTH, LogLevel, LogLine, Timeline
 
 _HEALTH_CHECKS_PER_CONTAINER = 4
 
-# How many harmless lines a host or container logs, each equally likely.
+# How many harmless lines a host or container logs. One entry is drawn, so 1 and
+# 2, which are listed twice, are twice as likely as 0 and 3.
 _USUAL_COUNTS = (0, 1, 1, 2, 2, 3)
 # The share that also repeat one message, and how often on average.
 _NOISY_SHARE = 0.1
 _NOISY_MINIMUM = 4
 _NOISY_AVERAGE_EXTRA = 12
+# How many times a day a host's small job runs on average, besides the one time
+# it always does.
+_JOB_AVERAGE_EXTRA_RUNS = 8
+_JOBS = (
+    ("package-index", "Refresh the package index"),
+    ("inventory", "Record the hardware inventory"),
+    ("certificates", "Renew internal certificates that are due"),
+)
 
 # A random stream of its own for each kind of line and subject, already seeded
 # from the Scenario's seed.
@@ -69,11 +80,33 @@ def _routine_lines(rack: Rack, timeline: Timeline, rng_for: RngFor) -> Iterator[
         for _ in range(rng.randint(1, 3)):
             text = f"audit: {rng.randint(2, 9)} access profiles checked, no changes"
             yield _line(rng, timeline, host.name, _Message("kernel", "info", text))
+        yield from _job_lines(rng_for("job", host.name), timeline, host.name)
     for container in rack.containers:
         rng = rng_for("logs", container.name)
         for _ in range(_HEALTH_CHECKS_PER_CONTAINER):
             text = f"health check passed in {int(rng.uniform(2, 30))} ms"
             yield _line(rng, timeline, container.name, _Message(container.service, "info", text))
+
+
+def _job_lines(rng: random.Random, timeline: Timeline, host: str) -> Iterator[LogLine]:
+    """A small job that runs at a fixed interval and writes next to nothing."""
+    unit, description = rng.choice(_JOBS)
+    interval = HISTORY_LENGTH / (1 + int(rng.expovariate(1 / _JOB_AVERAGE_EXTRA_RUNS)))
+    start = timeline.start + interval * rng.random()
+    while start <= timeline.end:
+        at = start.replace(microsecond=0)
+        done = at + timedelta(seconds=rng.randint(2, 9))
+        cpu, written = rng.uniform(0.5, 2), rng.uniform(0.2, 9)
+        for when, text in (
+            (at, f"Starting {unit}.service - {description}..."),
+            (
+                done,
+                f"{unit}.service: Consumed {cpu:.3f}s CPU time, {written:.1f}M written to disk.",
+            ),
+        ):
+            if timeline.start <= when <= timeline.end:
+                yield LogLine(at=when, subject=host, source="systemd", level="info", message=text)
+        start += interval
 
 
 def _harmless_lines(

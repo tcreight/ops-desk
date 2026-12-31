@@ -68,6 +68,8 @@ class ScenarioError(ValueError):
 # --- Stage 1: the file's shape ----------------------------------------------
 
 
+# A new text field that a Desk tool will serve must also be listed in
+# `_Builder._check_no_text_names_a_fault_type`, or it could give the answer away.
 class _FileModel(BaseModel):
     # extra="forbid": a misspelt key is an error, never silently ignored.
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -240,12 +242,18 @@ def _field_path(loc: tuple[int | str, ...]) -> str:
     return path or "(top level)"
 
 
-# What may stand between two words of one name: spaces, or a single mark such as
-# a hyphen, slash or zero-width space. A line break, bracket, dash with spaces
-# around it, or sentence punctuation starts a new clause instead.
-_JOINER = r"(?:[^\S\r\n]+|[^\w\s,;!?()\[\]{}\u2014]|_)?"
-# The end of a word, or the next hump of CamelCase as in `FailingDiskFault`.
-_WORD_END = r"(?:(?![^\W\d_])|(?<=[a-z])(?=[A-Z]))"
+# What may stand between two words of one name: spaces, one full stop, or a run
+# of marks such as hyphens, underscores, slashes or zero-width spaces. A line
+# break, bracket, dash with spaces around it, or sentence punctuation starts a
+# new clause instead, and so does an ellipsis.
+#
+# `--` without spaces counts as part of a name, although some authors type it for
+# a dash. Refusing "backup failing--disk full" costs its author a space or a
+# comma; letting `failing--disk` through would tell the agent the answer.
+_JOINER = r"(?:[^\S\r\n]+|\.|(?:[^\w\s.,;!?()\[\]{}\u2014]|_)+)?"
+# The end of a word, or the next hump of CamelCase as in `FailingDiskFault`, or
+# after an acronym as in `GPUFault`.
+_WORD_END = r"(?:(?![^\W\d_])|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
 
 
 def _named_fault_type(text: str) -> str | None:
