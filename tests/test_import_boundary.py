@@ -104,6 +104,18 @@ def test_no_part_of_the_desk_or_lab_comes_in_through_a_shared_module() -> None:
     assert result.stdout.strip() == ""
 
 
+@pytest.mark.parametrize("package", ["desk", "lab", "oncall"])
+@pytest.mark.parametrize(
+    "template",
+    ["import ops_desk.{0}\n", "from ops_desk import {0}\n", "from ops_desk.{0} import x\n"],
+)
+def test_a_shared_module_may_not_import_what_shares_it(template: str, package: str) -> None:
+    result = ruff_check(template.format(package), "src/ops_desk/logs.py")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "TID251" in result.stdout
+    assert "ADR-0004" in result.stdout
+
+
 def test_oncall_may_import_its_own_package() -> None:
     result = ruff_check("from ops_desk.oncall import thing\n", ONCALL_PROBE)
     assert result.returncode == 0, result.stdout + result.stderr

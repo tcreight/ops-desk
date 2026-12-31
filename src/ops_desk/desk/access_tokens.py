@@ -115,7 +115,9 @@ class SigningKeys:
                     response.raise_for_status()
             keys = _usable_keys(response.json())
         except (httpx2.HTTPError, TimeoutError, ValueError, RecursionError) as error:
-            _log.warning("signing keys not fetched", error_type=type(error).__name__)
+            _log.warning(
+                "signing keys not fetched", error_type=type(error).__name__, exc_info=error
+            )
             return
         self._keys = keys
         self._fetched_at = started_at

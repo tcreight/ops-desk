@@ -12,7 +12,12 @@ from pydantic import ValidationError
 from ops_desk.oncall.config import AgentConfig
 from ops_desk.oncall.desk_client import DeskTools, ToolOutcome
 from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
-from ops_desk.oncall.investigation_log import CallOutcome, log_finished, log_tool_call
+from ops_desk.oncall.investigation_log import (
+    CallOutcome,
+    log_finished,
+    log_stopped,
+    log_tool_call,
+)
 from ops_desk.oncall.model import Model, ModelTurn, ToolReply, ToolRequest
 from ops_desk.oncall.prices import cost_usd
 from ops_desk.oncall.prompt import LIMIT_REACHED_NOTE, NOT_RUN, SYSTEM_PROMPT, opening_message
@@ -52,6 +57,7 @@ async def investigate(
         finding = await progress.diagnose(incident, model)
     except InvestigationStoppedError as error:
         failure = str(error)
+        log_stopped(error)
     except asyncio.CancelledError:
         # Ctrl-C arrives as a cancellation (asyncio.run). Taking it back lets
         # the record reach the caller.

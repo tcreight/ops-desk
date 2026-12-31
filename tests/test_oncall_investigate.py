@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from mcp import Client
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS, CallToolResult
 from pydantic import ValidationError
 
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES
@@ -262,6 +265,26 @@ async def test_a_desk_lost_part_way_keeps_the_record_so_far() -> None:
     assert investigation.failure == "the Desk stopped answering"
     _, call = investigation.tool_calls
     assert call.is_error
+
+
+async def test_bad_arguments_go_back_to_the_model_and_the_investigation_goes_on(
+    desk: DeskConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Our Desk answers these with a tool error. A server may also refuse them with
+    # a protocol error, which in any other case ends the Investigation.
+    async def refuse(client: Client, name: str, arguments: dict[str, Any]) -> CallToolResult:
+        if name == "get_host":
+            raise MCPError(INVALID_PARAMS, "name must be a string")
+        return await call_tool(client, name, arguments)
+
+    call_tool = Client.call_tool
+    monkeypatch.setattr(Client, "call_tool", refuse)
+    model = ScriptedModel([asks(("get_host", {"name": 3})), asks(("list_hosts", {})), concludes()])
+    investigation = await investigate_inc_1(desk, model)
+    (reply,) = model.sent[1].tool_replies
+    assert (reply.text, reply.is_error) == ("name must be a string", True)
+    assert [call.is_error for call in investigation.tool_calls] == [False, True, False]
+    assert investigation.finding == NOTHING_WRONG
 
 
 def test_an_investigation_ends_in_a_finding_or_a_failure() -> None:

@@ -1,0 +1,15 @@
+# ADR-0004: the On-call agent and the Desk share the modules in this directory,
+# such as logs.py. One that imported the Desk or the Lab would bring them into the
+# agent, where ruff can't see an indirect import. Ruff uses the closest config
+# file, so this doesn't apply to oncall/, which has its own.
+extend = "../../pyproject.toml"
+
+[lint.per-file-ignores]
+# The Desk serves the Simulated lab, so these may import each other.
+"desk/**" = ["TID251"]
+"lab/**" = ["TID251"]
+
+[lint.flake8-tidy-imports.banned-api]
+"ops_desk.desk".msg = "A shared module must not import the Desk: the On-call agent uses it too (ADR-0004)."
+"ops_desk.lab".msg = "A shared module must not import the Lab: the On-call agent uses it too (ADR-0004)."
+"ops_desk.oncall".msg = "A shared module must not import the On-call agent: the Desk uses it too (ADR-0004)."
