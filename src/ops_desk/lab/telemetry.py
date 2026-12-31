@@ -11,23 +11,21 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal, NamedTuple
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import AwareDatetime
+
+from ops_desk.lab.models import FrozenModel
 
 type LogLevel = Literal["info", "warning", "error"]
 
 
-class _Frozen(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-
-class MetricPoint(_Frozen):
+class MetricPoint(FrozenModel):
     """One sample of a metric."""
 
     at: AwareDatetime
     value: float
 
 
-class MetricSeries(_Frozen):
+class MetricSeries(FrozenModel):
     """One metric of one host or container, with every sample from `start` to `end`."""
 
     subject: str
@@ -38,7 +36,7 @@ class MetricSeries(_Frozen):
     points: tuple[MetricPoint, ...]
 
 
-class LogLine(_Frozen):
+class LogLine(FrozenModel):
     """One log line written by a host or container. `source` is the program that wrote it."""
 
     at: AwareDatetime
@@ -48,7 +46,7 @@ class LogLine(_Frozen):
     message: str
 
 
-class LogSearchResult(_Frozen):
+class LogSearchResult(FrozenModel):
     """Every log line that matched, oldest first. No `lines` means nothing matched."""
 
     start: AwareDatetime

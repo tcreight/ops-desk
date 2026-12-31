@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import random
 import re
+from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from importlib.resources.abc import Traversable
@@ -13,9 +15,10 @@ import pytest
 from ops_desk.lab import history as history_module
 from ops_desk.lab.errors import InvalidWindowError, NotModeledError
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES, FaultSite, FaultType, Symptoms
+from ops_desk.lab.fault_types.decline import Decline
 from ops_desk.lab.fault_types.failing_disk import FailingDisk
 from ops_desk.lab.fault_types.throttled_gpu import ThrottledGpu
-from ops_desk.lab.models import Rack
+from ops_desk.lab.models import Fault, Rack
 from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, ScenarioError, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 from ops_desk.lab.telemetry import (
@@ -25,14 +28,12 @@ from ops_desk.lab.telemetry import (
     SAMPLE_INTERVAL,
     LogLine,
     SeriesKey,
+    Timeline,
 )
+from tests.helpers import SCENARIO_FILES
 
 LAB_CLOCK = datetime(2026, 12, 1, 3, tzinfo=UTC)
 HISTORY_START = LAB_CLOCK - timedelta(hours=24)
-SCENARIO_FILES = sorted(
-    (entry for entry in SCENARIOS.iterdir() if entry.name.endswith(".yaml")),
-    key=lambda entry: entry.name,
-)
 
 
 def lab_from(tmp_path: Path, body: str, *, seed: int = 5) -> SimulatedLab:
@@ -183,6 +184,21 @@ def test_the_driver_log_reports_what_the_metrics_show(tmp_path: Path, seed: int)
             assert point.value == float(reported)
 
 
+@pytest.mark.parametrize("seed", range(20))
+def test_the_driver_logs_only_a_clock_no_healthy_gpu_has(tmp_path: Path, seed: int) -> None:
+    # A healthy clock can be as low as 2455 MHz. A warning about a clock near
+    # that would contradict the metrics, where nothing looks wrong yet.
+    lab = lab_from(tmp_path, THROTTLED, seed=seed)
+    lines = lab.search_logs("gpu-1", "clock held at").lines
+    reported = [int(line.message.split("clock held at ")[1].split()[0]) for line in lines]
+    assert max(reported) < 2455 - 100
+    # Once it starts it reports every hour, up to the Lab clock.
+    assert len(lines) >= 4
+    assert [line.at for line in lines] == [
+        LAB_CLOCK - timedelta(hours=hours) for hours in reversed(range(len(lines)))
+    ]
+
+
 def test_a_throttled_gpu_changes_only_its_own_symptoms(tmp_path: Path) -> None:
     sick, well = lab_from(tmp_path, THROTTLED), lab_from(tmp_path, "")
     before, after = well.history.metrics, sick.history.metrics
@@ -289,7 +305,30 @@ def test_the_false_alarm_is_a_real_symptom_of_nothing() -> None:
     # Harmless: the count never moved, and nothing else about the disk is off.
     assert set(values(lab, "nas-1", "disk_pending_sectors")) == {0}
     assert max(values(lab, "nas-1", "disk_io_latency_ms")) <= 7
-    assert {line.level for line in lab.search_logs().lines} == {"info"}
+    assert_only_harmless_lines(lab)
+    # Nothing on nas-1 but a few lines, and none from what reports on disks.
+    from_nas = [line for line in unusual_lines(lab) if line.subject == "nas-1"]
+    assert len(from_nas) <= 3
+    assert not {line.source for line in from_nas} & {"smartd", "kernel"}
+    # The alert fires in the second the day's only disk check ran.
+    assert lab.search_logs("nas-1", "smartd").lines == checks
+    # The alert picks out nas-1 for a reason: no other disk comes close.
+    others = [host.name for host in lab.rack.hosts if host.name != "nas-1"]
+    assert max(lab.history.latest(host, "disk_reallocated_sectors") for host in others) <= 1
+    # A harmless warning close by, so "a warning near the alert" proves nothing.
+    before = incident.fired_at - timedelta(minutes=10)
+    assert lab.search_logs("nas-1", "warning", before, incident.fired_at).lines
+
+
+def test_the_reshaped_racks_alert_fires_on_a_reading_that_was_there() -> None:
+    lab = SimulatedLab(load_scenario(SCENARIOS / "reshaped-rack.yaml"))
+    alert = lab.get_incident("INC-1")
+    match = re.fullmatch(r"pve-2 memory usage above (\d+) percent", alert.summary)
+    assert match is not None
+    before, fired = lab.get_metric_series(
+        "pve-2", "memory_usage_percent", alert.fired_at - SAMPLE_INTERVAL, alert.fired_at
+    ).points
+    assert before.value <= float(match[1]) < fired.value
 
 
 # --- Healthy hosts and containers -------------------------------------------
@@ -326,11 +365,158 @@ def test_a_gpu_metric_of_a_host_without_a_gpu_is_an_error(tmp_path: Path) -> Non
             lab.get_metric_series(host, "gpu_clock_mhz")
 
 
-def test_a_healthy_lab_logs_only_routine_lines(healthy: SimulatedLab) -> None:
-    lines = healthy.search_logs().lines
-    assert {line.level for line in lines} == {"info"}
-    names = {item.name for item in (*healthy.rack.hosts, *healthy.rack.containers)}
-    assert {line.subject for line in lines} == names
+# Every warning and error a healthy host or container may log, spelled out here so
+# that a new or reworded one has to be judged harmless again.
+HARMLESS_ON_A_HOST = (
+    r"chronyd warning: 1 of 4 time sources did not answer; still synchronized to the other 3",
+    r"cron warning: \(root\) no mail program installed, discarding job output",
+    r"systemd warning: \S+\.service:\d+: Unknown key 'ProtectHostnames' in section 'Service', ignoring",
+    r"unattended-upgrades warning: [2-9] packages held back; none is a security update",
+    r"smartd warning: Device: /dev/sr0, an optical drive has no health data; not monitored",
+    r"kernel warning: audit: duplicate records suppressed",
+    r"kernel error: ACPI BIOS Error \(bug\): unused table entry could not be resolved; entry ignored",
+    r"kernel error: bluetooth hci0: firmware file not found; the adapter is not in use",
+    r"sshd error: connection closed by a port check before login; no session was opened",
+)
+HARMLESS_IN_A_CONTAINER = (
+    r"warning: a client connected with a deprecated protocol version; accepted",
+    r"warning: usage report skipped: usage reports are turned off in the settings",
+    r"warning: running [2-5] minor releases behind the latest; none fixes a security problem",
+    r"warning: TLS certificate expires in (3[1-9]|4\d) days; it renews automatically at 30 days",
+    r"error: rejected a malformed request from a client; nothing was changed",
+    r"error: refused a client with an expired token; it came back with a new one and was accepted",
+    r"error: a port check closed its connection before sending a request",
+)
+# What the Fault types leave behind, including the planned OOM-looping
+# container and filling NAS volume.
+SYMPTOM_WORDS = re.compile(
+    r"disk|sector|i/o|read|writ|fsync|slow|latency|gpu|clock|temperature|throttl|hot|"
+    r"memory|oom|kill|exit|crash|restart|start|loop|volume|space|full|quota|capacity|storage",
+    re.IGNORECASE,
+)
+
+
+def unusual_lines(lab: SimulatedLab) -> list[LogLine]:
+    return [line for line in lab.history.logs if line.level != "info"]
+
+
+def assert_only_harmless_lines(lab: SimulatedLab) -> None:
+    """Every line that isn't routine is one of the harmless ones above."""
+    services = {container.name: container.service for container in lab.rack.containers}
+    for line in unusual_lines(lab):
+        if line.subject in services:
+            assert line.source == services[line.subject]
+            text, allowed = f"{line.level}: {line.message}", HARMLESS_IN_A_CONTAINER
+        else:
+            text, allowed = f"{line.source} {line.level}: {line.message}", HARMLESS_ON_A_HOST
+        assert any(re.fullmatch(pattern, text) for pattern in allowed), line
+        assert not SYMPTOM_WORDS.search(line.message), line
+
+
+def healthy_lab(seed: int) -> SimulatedLab:
+    return SimulatedLab(load_scenario(BASE_SCENARIO).model_copy(update={"seed": seed}))
+
+
+@pytest.fixture(scope="module")
+def healthy_labs() -> list[SimulatedLab]:
+    return [healthy_lab(seed) for seed in range(2000)]
+
+
+def test_a_healthy_lab_logs_routine_and_harmless_lines(healthy_labs: list[SimulatedLab]) -> None:
+    for lab in healthy_labs:
+        assert_only_harmless_lines(lab)
+        hosts = {host.name for host in lab.rack.hosts}
+        names = hosts | {container.name for container in lab.rack.containers}
+        assert {line.subject for line in lab.history.logs if line.level == "info"} == names
+        # Hosts and containers alike.
+        noisy = {line.subject for line in unusual_lines(lab)}
+        assert noisy & hosts
+        assert noisy - hosts
+
+
+def test_every_harmless_line_is_used(healthy_labs: list[SimulatedLab]) -> None:
+    lines = {
+        f"{line.source} {line.level}: {line.message}"
+        for lab in healthy_labs[:100]
+        for line in unusual_lines(lab)
+    }
+    for pattern in (*HARMLESS_ON_A_HOST, *(rf"\S+ {text}" for text in HARMLESS_IN_A_CONTAINER)):
+        assert any(re.fullmatch(pattern, line) for line in lines), pattern
+
+
+def test_a_subject_never_contradicts_itself(healthy_labs: list[SimulatedLab]) -> None:
+    # "Expires in 34 days" and "expires in 46 days" from one container would be
+    # a puzzle, not background noise.
+    for lab in healthy_labs[:100]:
+        details: dict[tuple[str, str], str] = {}
+        for line in unusual_lines(lab):
+            shape = re.sub(r"\d+", "N", line.message)
+            assert details.setdefault((line.subject, shape), line.message) == line.message
+
+
+# No Fault type may add more lines than this about one subject. Every count up to
+# it must turn up in a healthy Lab.
+MOST_SYMPTOM_LINES = 35
+
+
+@pytest.mark.parametrize("name", sorted(KNOWN_FAULT_TYPES))
+def test_no_source_level_or_line_count_proves_a_fault(
+    healthy_labs: list[SimulatedLab], name: str
+) -> None:
+    # Otherwise one search, such as for "kernel" or "error", would answer the
+    # Incident without reading a line. A new Fault type is covered as soon as
+    # it is registered.
+    fault_type = KNOWN_FAULT_TYPES[name]
+    rack = healthy_labs[0].rack
+    subjects = [item.name for item in (*rack.hosts, *rack.containers)]
+    targets = [subject for subject in subjects if fault_type.target_problem(subject, rack) is None]
+    faulty_labs = [
+        SimulatedLab(
+            lab.scenario.model_copy(
+                update={"faults": (Fault(type=name, target=targets[index % len(targets)]),)}
+            )
+        )
+        for index, lab in enumerate(healthy_labs[:300])
+    ]
+
+    def origins(labs: list[SimulatedLab]) -> set[tuple[str, str, str]]:
+        return {
+            (line.subject, line.source, line.level) for lab in labs for line in lab.history.logs
+        }
+
+    assert origins(faulty_labs) <= origins(healthy_labs)
+
+    def counts(lab: SimulatedLab) -> Counter[str]:
+        return Counter(line.subject for line in unusual_lines(lab))
+
+    for healthy, faulty in zip(healthy_labs, faulty_labs, strict=False):
+        added = counts(faulty) - counts(healthy)
+        assert max(added.values()) <= MOST_SYMPTOM_LINES
+    hosts = {host.name for host in rack.hosts}
+    for kind in (hosts, set(subjects) - hosts):
+        seen = {counts(lab)[subject] for lab in healthy_labs for subject in kind}
+        assert set(range(MOST_SYMPTOM_LINES + 1)) <= seen
+        # Healthy counts have no upper limit, so there is no number above which
+        # a Fault is certain, not even for a noisy host with a Fault on top.
+        assert max(seen) > 2 * MOST_SYMPTOM_LINES
+
+
+def test_a_failing_disk_still_stands_out_by_volume(healthy_labs: list[SimulatedLab]) -> None:
+    fault = Fault(type="failing-disk", target="pve-3")
+    quieter = 0
+    for lab in healthy_labs[:100]:
+        sick = SimulatedLab(lab.scenario.model_copy(update={"faults": (fault,)}))
+        per_subject = Counter(line.subject for line in unusual_lines(sick))
+        quieter += per_subject["pve-3"] <= max(per_subject[h] for h in ("pve-1", "pve-2", "nas-1"))
+    assert quieter < 10
+
+
+@pytest.mark.parametrize("scenario", SCENARIO_FILES, ids=lambda entry: entry.name)
+def test_the_harmless_lines_are_the_same_with_and_without_a_fault(scenario: Traversable) -> None:
+    loaded = load_scenario(scenario)
+    healthy = SimulatedLab(loaded.model_copy(update={"faults": ()}))
+    assert_only_harmless_lines(healthy)
+    assert set(healthy.history.logs) <= set(SimulatedLab(loaded).history.logs)
 
 
 def test_adding_a_host_leaves_every_other_series_unchanged(tmp_path: Path) -> None:
@@ -474,6 +660,24 @@ def test_two_incidents_need_an_id() -> None:
     with pytest.raises(NotModeledError, match="more than one Incident; .* INC-1, INC-2"):
         lab.get_incident()
     assert lab.get_incident("INC-2").subject is None
+
+
+# --- What the Fault types share ---------------------------------------------
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_decline_starts_with_the_first_draw_and_ends_at_the_lab_clock(seed: int) -> None:
+    timeline = Timeline.ending_at(LAB_CLOCK)
+    decline = Decline.draw(random.Random(seed), timeline)
+    # The first draw: drawing the onset later would change every Fault's symptoms.
+    expected = LAB_CLOCK - timedelta(hours=random.Random(seed).uniform(8, 12))
+    assert decline.onset == expected
+    assert list(decline.progress) == sorted(decline.progress)
+    assert (decline.progress[0], decline.progress[-1]) == (0, 1)
+    for at, progress in zip(timeline.samples, decline.progress, strict=True):
+        assert (progress > 0) == (at > decline.onset)
+    assert timedelta(0) <= LAB_CLOCK - decline.time_at(1) < timedelta(seconds=2)
+    assert abs(decline.time_at(0) - decline.onset) < timedelta(seconds=1)
 
 
 # --- The Fault type interface -----------------------------------------------

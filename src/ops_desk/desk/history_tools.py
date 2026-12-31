@@ -6,17 +6,15 @@ and errors. None of it may name what the Scenario hides.
 
 from __future__ import annotations
 
-from collections.abc import Generator, Iterable
-from contextlib import contextmanager
+from collections.abc import Iterable
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import AwareDatetime, Field
 
+from ops_desk.desk.tool_errors import lab_errors_reach_the_client
 from ops_desk.lab.backend import LabBackend
-from ops_desk.lab.errors import InvalidWindowError, NotModeledError
 from ops_desk.lab.models import Incident
 from ops_desk.lab.telemetry import (
     CONTAINER_METRICS,
@@ -55,19 +53,6 @@ _METRIC_SERIES_DESCRIPTION = (
 )
 
 
-@contextmanager
-def _lab_errors_reach_the_client() -> Generator[None]:
-    """Re-raise the Lab's own errors as `ToolError`.
-
-    The MCP SDK passes only a `ToolError`'s message to the client. Any other
-    exception counts as a crash and arrives as a bare "Error executing tool".
-    """
-    try:
-        yield
-    except (NotModeledError, InvalidWindowError) as error:
-        raise ToolError(str(error)) from error
-
-
 def add_history_tools(server: MCPServer, lab: LabBackend, annotations: ToolAnnotations) -> None:
     @server.tool(annotations=annotations, description=_METRIC_SERIES_DESCRIPTION)
     def get_metric_series(
@@ -76,7 +61,7 @@ def add_history_tools(server: MCPServer, lab: LabBackend, annotations: ToolAnnot
         start: _Start = None,
         end: _End = None,
     ) -> MetricSeries:
-        with _lab_errors_reach_the_client():
+        with lab_errors_reach_the_client():
             return lab.get_metric_series(subject, metric, start, end)
 
     @server.tool(annotations=annotations)
@@ -99,7 +84,7 @@ def add_history_tools(server: MCPServer, lab: LabBackend, annotations: ToolAnnot
         end: _End = None,
     ) -> LogSearchResult:
         """Search log lines by host or container, time window and text, oldest first."""
-        with _lab_errors_reach_the_client():
+        with lab_errors_reach_the_client():
             return lab.search_logs(subject, text, start, end)
 
     @server.tool(annotations=annotations)
@@ -110,5 +95,5 @@ def add_history_tools(server: MCPServer, lab: LabBackend, annotations: ToolAnnot
         ] = None,
     ) -> Incident:
         """Get the Incident that started the Investigation: what fired, when, and about what."""
-        with _lab_errors_reach_the_client():
+        with lab_errors_reach_the_client():
             return lab.get_incident(incident_id)
