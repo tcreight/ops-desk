@@ -9,6 +9,7 @@ from __future__ import annotations
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
+from ops_desk.desk.history_tools import add_history_tools
 from ops_desk.lab.backend import LabBackend
 from ops_desk.lab.models import Host
 
@@ -34,4 +35,5 @@ def build_mcp_server(lab: LabBackend) -> MCPServer:
         """List every host in the Lab: its name, role, address, CPU cores and memory."""
         return list(lab.list_hosts())
 
+    add_history_tools(server, lab, READ_ONLY)
     return server

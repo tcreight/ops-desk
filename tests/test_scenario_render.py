@@ -25,6 +25,8 @@ hosts:
     pve-2: {memory_gib: 64}
 containers:
   remove: [llm, notebooks]
+faults:
+  - {type: failing-disk, target: pve-3}
 incidents:
   - {id: INC-1, summary: pve-2 memory pressure, fired_at: 2026-12-01T02:55:00Z, subject: pve-2}
 """
@@ -48,7 +50,14 @@ def test_loading_the_same_scenario_twice_renders_identically(changed: Path) -> N
 
 def test_render_has_the_scenario_header_and_the_lab(changed: Path) -> None:
     state = json.loads(render_file(changed))
-    assert sorted(state) == ["containers", "faults", "hosts", "incidents", "scenario"]
+    assert sorted(state) == [
+        "containers",
+        "faults",
+        "history",
+        "hosts",
+        "incidents",
+        "scenario",
+    ]
     assert state["scenario"] == {
         "lab_clock": "2026-12-01T03:00:00Z",
         "name": "changed",

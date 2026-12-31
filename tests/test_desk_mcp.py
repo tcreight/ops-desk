@@ -94,20 +94,26 @@ async def test_the_endpoint_answers_at_mcp_without_a_redirect(desk_url: str) -> 
     assert status == 200
 
 
-async def test_the_desk_serves_exactly_list_hosts(desk_url: str) -> None:
+async def test_the_desk_serves_exactly_these_tools(desk_url: str) -> None:
     async with Client(desk_url) as client:
         tools = (await client.list_tools()).tools
-    assert [tool.name for tool in tools] == ["list_hosts"]
+    assert [tool.name for tool in tools] == [
+        "list_hosts",
+        "get_metric_series",
+        "search_logs",
+        "get_incident",
+    ]
 
 
-async def test_list_hosts_is_annotated_read_only(desk_url: str) -> None:
-    # ADR-0002: clients can see that the tool never changes the Lab.
+async def test_every_tool_is_annotated_read_only(desk_url: str) -> None:
+    # ADR-0002: clients can see that no tool ever changes the Lab.
     async with Client(desk_url) as client:
-        (tool,) = (await client.list_tools()).tools
-    assert tool.annotations is not None
-    assert tool.annotations.read_only_hint is True
-    assert tool.annotations.destructive_hint is False
-    assert tool.annotations.idempotent_hint is True
+        tools = (await client.list_tools()).tools
+    for tool in tools:
+        assert tool.annotations is not None, tool.name
+        assert tool.annotations.read_only_hint is True, tool.name
+        assert tool.annotations.destructive_hint is False, tool.name
+        assert tool.annotations.idempotent_hint is True, tool.name
 
 
 async def test_list_hosts_returns_the_base_racks_hosts(desk_url: str) -> None:

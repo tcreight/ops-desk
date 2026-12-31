@@ -32,17 +32,13 @@ from pydantic import (
 )
 
 from ops_desk.lab.base_rack import ADDRESS_RANGE, BASE_RACK, fqdn_for
+from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES
 from ops_desk.lab.models import Container, Fault, Host, HostRole, Incident, Rack
 
 # The packaged Scenarios ship inside the package, so an installed Desk (and its
 # Docker image) finds them without a separate copy step.
 SCENARIOS: Traversable = files("ops_desk") / "scenarios"
 BASE_SCENARIO: Traversable = SCENARIOS / "base.yaml"
-
-# The Fault types a Scenario may name. Empty until the first Fault type (#5):
-# a Fault that nothing generates symptoms for must fail loudly, not sit
-# silently in a Scenario (ADR-0006).
-KNOWN_FAULT_TYPES: frozenset[str] = frozenset()
 
 
 class ScenarioError(ValueError):
@@ -262,16 +258,16 @@ class _Builder:
         self._apply_hosts()
         self._apply_containers()
         self._check_container_hosts()
+        self._check_shared_names()
         self._check_addresses()
-        self._check_faults()
+        rack = Rack(hosts=tuple(self._hosts.values()), containers=tuple(self._containers.values()))
+        self._check_faults(rack)
         self._check_incidents()
         return Scenario(
             name=self._file.name,
             seed=self._file.seed,
             lab_clock=self._file.lab_clock,
-            rack=Rack(
-                hosts=tuple(self._hosts.values()), containers=tuple(self._containers.values())
-            ),
+            rack=rack,
             faults=self._file.faults,
             incidents=self._file.incidents,
         )
@@ -371,6 +367,13 @@ class _Builder:
                 f"{', '.join(names)}; remove them or move them to another host too"
             )
 
+    def _check_shared_names(self) -> None:
+        # Incidents, metrics and logs name a host or container by name alone,
+        # so one name must never mean both.
+        for name in self._containers:
+            if name in self._hosts:
+                self.problems.append(f"containers: '{name}' is also the name of a host")
+
     def _check_addresses(self) -> None:
         # Unchanged Base rack addresses are valid by construction; only new or
         # changed ones are checked, each against everything already claimed.
@@ -395,13 +398,24 @@ class _Builder:
             else:
                 claimed[address] = name
 
-    def _check_faults(self) -> None:
+    def _check_faults(self, rack: Rack) -> None:
         known = ", ".join(sorted(KNOWN_FAULT_TYPES)) or "none"
+        seen: set[Fault] = set()
         for index, fault in enumerate(self._file.faults):
-            if fault.type not in KNOWN_FAULT_TYPES:
+            fault_type = KNOWN_FAULT_TYPES.get(fault.type)
+            if fault_type is None:
                 self.problems.append(
                     f"faults[{index}].type: unknown Fault type '{fault.type}'; known types: {known}"
                 )
+                continue
+            problem = fault_type.target_problem(fault.target, rack)
+            if problem is not None:
+                self.problems.append(f"faults[{index}].target: {problem}")
+            elif fault in seen:
+                self.problems.append(
+                    f"faults[{index}]: '{fault.target}' already has a {fault.type} Fault"
+                )
+            seen.add(fault)
 
     def _check_incidents(self) -> None:
         seen: set[str] = set()

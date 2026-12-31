@@ -276,10 +276,30 @@ def test_no_faults_is_valid(tmp_path: Path) -> None:
 
 
 def test_a_fault_of_an_unknown_type_is_rejected(tmp_path: Path) -> None:
-    # No Fault type exists yet (#5), so every Fault fails loudly rather than
-    # sitting in a Scenario with nothing generating its symptoms (ADR-0006).
-    message = error_for(write(tmp_path, "faults:\n  - {type: failing-disk, target: nas-1}\n"))
-    assert "faults[0].type: unknown Fault type 'failing-disk'" in message
+    # A Fault that nothing generates symptoms for fails loudly rather than
+    # sitting in a Scenario unnoticed (ADR-0006).
+    message = error_for(write(tmp_path, "faults:\n  - {type: gremlins, target: nas-1}\n"))
+    assert "faults[0].type: unknown Fault type 'gremlins'; known types: failing-disk" in message
+
+
+@pytest.mark.parametrize("target", ["pve-9", "database"])
+def test_a_failing_disk_needs_a_host_in_the_scenario(tmp_path: Path, target: str) -> None:
+    message = error_for(write(tmp_path, f"faults:\n  - {{type: failing-disk, target: {target}}}\n"))
+    assert f"faults[0].target: no host named '{target}'" in message
+
+
+def test_the_same_fault_twice_is_rejected(tmp_path: Path) -> None:
+    fault = "  - {type: failing-disk, target: nas-1}\n"
+    message = error_for(write(tmp_path, f"faults:\n{fault}{fault}"))
+    assert "faults[1]: 'nas-1' already has a failing-disk Fault" in message
+
+
+def test_a_container_cannot_share_a_hosts_name(tmp_path: Path) -> None:
+    # Metrics, logs and Incidents find a host or container by name alone.
+    message = error_for(
+        write(tmp_path, "containers:\n  add:\n    - {name: nas-1, host: nas-1, service: minio}\n")
+    )
+    assert "containers: 'nas-1' is also the name of a host" in message
 
 
 def test_an_incident_is_loaded(tmp_path: Path) -> None:
