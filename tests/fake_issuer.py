@@ -27,13 +27,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+import anyio
 import jwt
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, RedirectResponse, Response
+from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from tests.serving import free_port, serving
@@ -52,6 +53,8 @@ class FakeIssuer:
         self.default_scopes = ["lab:read"]
         self.token_seconds = TOKEN_SECONDS
         self.jwks_status = 200
+        # Sends the keys this slowly, a little at a time.
+        self.jwks_takes_seconds = 0.0
         self.registration_open = True
         # What happened, for tests to look at.
         self.jwks_fetches = 0
@@ -150,7 +153,16 @@ class FakeIssuer:
             {**json.loads(RSAAlgorithm.to_jwk(key.public_key())), "kid": key_id, "use": "sig"}
             for key_id, key in self._keys.items()
         ]
+        if self.jwks_takes_seconds:
+            return StreamingResponse(self._slowly(json.dumps({"keys": keys})))
         return JSONResponse({"keys": keys}, status_code=self.jwks_status)
+
+    async def _slowly(self, body: str) -> AsyncGenerator[str]:
+        # Spaces in front of JSON mean nothing.
+        for _ in range(int(self.jwks_takes_seconds / 0.1)):
+            yield " "
+            await anyio.sleep(0.1)
+        yield body
 
     async def _register(self, request: Request) -> Response:
         body = await request.json()

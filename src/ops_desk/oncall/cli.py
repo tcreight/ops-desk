@@ -18,7 +18,7 @@ from ops_desk.oncall.config import (
     AgentConfig,
 )
 from ops_desk.oncall.desk_client import connect_to_desk
-from ops_desk.oncall.desk_login import TOKEN_VARIABLE, DeskLogin, desk_login
+from ops_desk.oncall.desk_login import NEW_LOGIN_FLAG, TOKEN_VARIABLE, DeskLogin, desk_login
 from ops_desk.oncall.errors import CannotInvestigateError
 from ops_desk.oncall.investigate import investigate
 from ops_desk.oncall.model import Model
@@ -37,6 +37,8 @@ class OncallArgs:
     # None means the Desk's only Incident.
     incident_id: str | None
     config: AgentConfig
+    # Forget the login kept for this Desk and ask for another.
+    new_login: bool = False
 
 
 def _tool_call_limit(text: str) -> int:
@@ -70,6 +72,11 @@ def parse_args(argv: Sequence[str] | None = None) -> OncallArgs:
         default=DEFAULT_MAX_TOOL_CALLS,
         help="most tool calls the agent may make, including the one that reads the Incident (default: %(default)s)",
     )
+    parser.add_argument(
+        NEW_LOGIN_FLAG,
+        action="store_true",
+        help="forget the login kept for this Desk and log in again, such as with another account",
+    )
     namespace = parser.parse_args(argv)
     # argparse hands back untyped attributes; copy them into a typed record.
     incident_id: str | None = namespace.incident
@@ -79,6 +86,7 @@ def parse_args(argv: Sequence[str] | None = None) -> OncallArgs:
         config=AgentConfig(
             model=str(namespace.model), max_tool_calls=int(namespace.max_tool_calls)
         ),
+        new_login=bool(namespace.new_login),
     )
 
 
@@ -112,7 +120,9 @@ def _run(args: OncallArgs) -> Investigation:
     finished: list[Investigation] = []
     try:
         api_key = api_key_from(os.environ)
-        login = desk_login(os.environ, args.desk_url, may_ask=_at_a_terminal())
+        login = desk_login(
+            os.environ, args.desk_url, may_ask=_at_a_terminal(), new_login=args.new_login
+        )
         asyncio.run(_investigate_with_claude(args, api_key, login, finished.append))
     except KeyboardInterrupt, Exception:
         # With a record, only closing the connections was cut short or failed.

@@ -35,6 +35,8 @@ KEYS_LAST_SECONDS = 600
 # At most one fetch in this time, whatever callers send. A new key is still
 # picked up on first use, unless keys were fetched this recently.
 FETCH_AT_MOST_EVERY_SECONDS = 30
+# For the whole fetch. The HTTP client's own timeout starts again with every read,
+# so a slow trickle would never reach it.
 FETCH_TIMEOUT_SECONDS = 5
 
 
@@ -56,14 +58,21 @@ class SigningKeys:
         self._keys: Mapping[str, jwt.PyJWK] = {}
         self._expire_at = float("-inf")
         self._next_fetch_at = float("-inf")
+        # By the wall clock, to compare with a token's `iat`.
+        self._fetched_at = float("-inf")
         self._last_fetch_failed = False
         self._lock = anyio.Lock()
 
-    async def get(self, key_id: str) -> jwt.PyJWK | None:
+    async def get(self, key_id: str, issued_at: object = None) -> jwt.PyJWK | None:
         """Return the key, or None if AuthKit has no such key.
 
+        `issued_at` is the token's own claim of when it was signed. It isn't
+        verified, and only chooses between two ways to refuse.
+
         Raises `RefusedError` if the keys can't be fetched, so that nobody gets
-        in on keys that are out of date.
+        in on keys that are out of date. Also if the key may be newer than the
+        last fetch and it's too soon for another: a 401 would send the client
+        off to log in again, for a token that works half a minute later.
         """
         if key := self._current(key_id):
             return key
@@ -74,11 +83,22 @@ class SigningKeys:
             if self._clock() >= self._next_fetch_at:
                 self._next_fetch_at = self._clock() + FETCH_AT_MOST_EVERY_SECONDS
                 await self._fetch()
-            if self._last_fetch_failed or self._clock() >= self._expire_at:
+                may_be_newer = False
+            else:
+                may_be_newer = (
+                    isinstance(issued_at, int | float)
+                    and issued_at > self._fetched_at - LEEWAY_SECONDS
+                )
+            key = self._current(key_id)
+            if (
+                self._last_fetch_failed
+                or self._clock() >= self._expire_at
+                or (key is None and may_be_newer)
+            ):
                 raise RefusedError(
                     503, "The Desk can't check tokens at the moment. Try again shortly."
                 )
-            return self._current(key_id)
+            return key
 
     def _current(self, key_id: str) -> jwt.PyJWK | None:
         return self._keys.get(key_id) if self._clock() < self._expire_at else None
@@ -86,15 +106,18 @@ class SigningKeys:
     async def _fetch(self) -> None:
         # Stands unless the fetch finishes, even if the caller goes away.
         self._last_fetch_failed = True
+        started_at = time.time()
         try:
-            async with httpx2.AsyncClient(timeout=FETCH_TIMEOUT_SECONDS) as client:
-                response = await client.get(self._url)
-                response.raise_for_status()
+            with anyio.fail_after(FETCH_TIMEOUT_SECONDS):
+                async with httpx2.AsyncClient(timeout=FETCH_TIMEOUT_SECONDS) as client:
+                    response = await client.get(self._url)
+                    response.raise_for_status()
             keys = _usable_keys(response.json())
-        except (httpx2.HTTPError, ValueError, RecursionError) as error:
+        except (httpx2.HTTPError, TimeoutError, ValueError, RecursionError) as error:
             logger.warning("Can't fetch the signing keys: %s", type(error).__name__)
             return
         self._keys = keys
+        self._fetched_at = started_at
         self._expire_at = self._clock() + KEYS_LAST_SECONDS
         self._last_fetch_failed = False
 
@@ -167,7 +190,8 @@ class AuthKitTokenVerifier:
         # Before looking for the key, so that junk never causes a fetch.
         if header.get("alg") != ALGORITHM or not isinstance(key_id, str):
             raise jwt.InvalidTokenError("not signed the way AuthKit signs")
-        key = await self._keys.get(key_id)
+        unverified: dict[str, Any] = jwt.decode(token, options={"verify_signature": False})
+        key = await self._keys.get(key_id, unverified.get("iat"))
         if key is None:
             raise jwt.InvalidTokenError("signed with an unknown key")
         claims: dict[str, Any] = jwt.decode(
@@ -210,7 +234,12 @@ class AnswerRefusals:
                 {
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": {"code": INVALID_REQUEST, "message": refused.message},
+                    # The status again, because an MCP client passes on only this.
+                    "error": {
+                        "code": INVALID_REQUEST,
+                        "message": refused.message,
+                        "data": {"status": refused.status},
+                    },
                 },
                 status_code=refused.status,
                 headers={"Retry-After": str(FETCH_AT_MOST_EVERY_SECONDS)}

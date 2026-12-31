@@ -9,10 +9,10 @@ The allowlist holds user ids because an access token carries no email address.
 
 ## Consequences
 
-- `lab:read` is checked on the whole MCP endpoint, before any message is read. Only there can the answer still be an HTTP 403, and a new tool is covered without its author doing anything. A tool that needs a different scope would need a new design, but ADR-0002 rules out the likely reason for one.
+- `lab:read` is checked on the whole MCP endpoint, before any message is read. Only there can the answer still be an HTTP 403, and a new tool is covered without its author doing anything. A tool that needs a different scope would need a new design, but ADR-0002 rules out the likely reason for one through Phases 1 to 3.
 - `investigations:write` will reach every allowlisted person's MCP clients too, once it is a default scope. The scope limits what a token is for, not who holds it.
 - A Desk that other machines can reach doesn't start without auth, unless `DESK_AUTH=off` says so.
-- Adding or removing a person means a deploy.
+- Adding or removing a person means a deploy. Running the CI workflow by hand on `main` does one without a merge.
 
 ## Considered Options
 

@@ -6,7 +6,7 @@ import json
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from mcp import Client
 from mcp.client.oauth import OAuthError
@@ -56,10 +56,13 @@ def read_only_tools(tools: Iterable[Tool]) -> tuple[ToolSpec, ...]:
 class DeskConnection:
     """An open connection to a Desk. Get one from `connect_to_desk`."""
 
-    def __init__(self, client: Client, url: str, tools: tuple[ToolSpec, ...]) -> None:
+    def __init__(
+        self, client: Client, url: str, tools: tuple[ToolSpec, ...], login: DeskLogin | None
+    ) -> None:
         self._client = client
         self._url = url
         self._tools = tools
+        self._login = login
 
     @property
     def tools(self) -> tuple[ToolSpec, ...]:
@@ -78,8 +81,9 @@ class DeskConnection:
         except OAuthError as error:
             # The token ran out and couldn't be renewed. Ends the Investigation
             # but keeps its record.
+            reason = self._login.explain(error) if self._login else str(error)
             raise InvestigationStoppedError(
-                f"the login to the Desk at {self._url} stopped working during {name}: {error}"
+                f"the login to the Desk at {self._url} stopped working during {name}: {reason}"
             ) from error
         except MCPError as error:
             return ToolOutcome(str(error), True)
@@ -105,28 +109,41 @@ async def connect_to_desk(
     # Entered and left by hand. `async with` would wrap any exception raised in
     # the body in the SDK's own ExceptionGroups.
     try:
+        if login is not None:
+            await login.prepare()
         await client.__aenter__()
     except Exception as error:
-        raise _unreachable(url, error) from error
+        raise _cannot_connect(url, login, error) from error
     try:
         try:
             listed = await client.list_tools()
         except (MCPError, OAuthError) as error:
-            raise _unreachable(url, error) from error
+            raise _cannot_connect(url, login, error) from error
         if login is not None:
             login.stop_asking()
-        yield DeskConnection(client, url, read_only_tools(listed.tools))
+        yield DeskConnection(client, url, read_only_tools(listed.tools), login)
     finally:
         await client.__aexit__(None, None, None)
 
 
-def _unreachable(url: str, error: Exception) -> CannotInvestigateError:
+def _cannot_connect(url: str, login: DeskLogin | None, error: Exception) -> CannotInvestigateError:
     cause: BaseException = error
     while isinstance(cause, BaseExceptionGroup):
         # The SDK nests the one real cause inside its task groups' errors.
         cause = cause.exceptions[0]  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
     if isinstance(cause, OAuthError):
-        return CannotInvestigateError(f"can't log in to the Desk at {url}: {cause}")
+        reason = login.explain(cause) if login else str(cause)
+        return CannotInvestigateError(f"can't log in to the Desk at {url}: {reason}")
+    if isinstance(cause, MCPError):
+        # Set if the Desk was reached and said no: it puts the HTTP status here.
+        data = cast(object, cause.data)
+        status = cast(dict[str, Any], data).get("status") if isinstance(data, dict) else None
+        if status == 403 and login is not None:
+            return CannotInvestigateError(
+                f"the Desk at {url} refused this login: {cause.message} {login.after_refusal()}"
+            )
+        if status is not None:
+            return CannotInvestigateError(f"the Desk at {url} refused: {cause.message}")
     return CannotInvestigateError(f"can't reach a Desk at {url}: {cause}")
 
 

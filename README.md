@@ -82,6 +82,7 @@ The Desk is an OAuth resource server (ADR-0005). It checks access tokens from Wo
 | a token without the `lab:read` scope, which every tool needs | 403 `insufficient_scope` |
 | a token whose user isn't in `DESK_ALLOWED_USERS` (ADR-0007) | 403, naming the user id |
 | any token, while AuthKit's signing keys can't be fetched and the last ones are over 10 minutes old | 503 |
+| a token signed with a key newer than the Desk's last fetch, for the up to 30 seconds until it may fetch again | 503 |
 
 A second scope, `investigations:write`, is reserved for storing Investigations (#11).
 
@@ -104,6 +105,7 @@ uv run oncall --incident INC-1
 |---|---|---|
 | `--desk` | `http://127.0.0.1:8000/mcp` | the Desk's MCP endpoint |
 | `--incident` | the Desk's only Incident | which Incident to investigate; needed when there is more than one |
+| `--new-login` | off | forget the login kept for this Desk, and log in again |
 | `--model` | `claude-sonnet-5-5` | the Claude model |
 | `--max-tool-calls` | `30` | the most tool calls the agent may make, at least 2; reading the Incident is the first |
 
@@ -114,6 +116,8 @@ The exit code is 0 for a Finding, 1 when the Investigation ended without one (th
 ### Log in to a Desk
 
 If the Desk asks for a login, the agent opens your browser. That needs a person at a terminal, on the same machine as the browser. The login is then kept for later runs in `~/.local/state/ops-desk/` (or `$XDG_STATE_HOME/ops-desk/`), in a file only you can read. It isn't encrypted, and it doesn't run out by itself, so delete the directory to log out.
+
+To switch to another account, first log out of the old one in the browser: clear its cookies for the AuthKit domain, or AuthKit may log you straight back in. Then run the agent with `--new-login`, which forgets the login for that Desk only.
 
 Without a person there, as in CI, put an access token in `ONCALL_DESK_TOKEN`. The agent doesn't store it, and refuses to send it to any Desk but the one it was issued for. It can't renew it either, and AuthKit's access tokens last five minutes by default.
 
@@ -184,7 +188,7 @@ fly tokens create deploy --app "$APP" --name github-actions --expiry 8760h | gh 
 gh variable set FLY_APP --body "$APP"
 ```
 
-The next merge to `main` deploys. To deploy without waiting for one, re-run the latest `main` run: `gh run rerun "$(gh run list --workflow CI --branch main --limit 1 --json databaseId --jq '.[0].databaseId')"`. To pause deploys, run `gh variable delete FLY_APP`.
+The next merge to `main` deploys. To deploy without waiting for one, run `gh workflow run CI --ref main`. It deploys the current `main` with the current settings, after the same CI gates. To pause deploys, run `gh variable delete FLY_APP`.
 
 If the deploy succeeds but the URL doesn't resolve, the app has no public IP addresses. The first deploy allocates them, but only logs a failure to do so, and later deploys don't try again. Allocate them by hand (both are free):
 
@@ -197,18 +201,20 @@ fly ips allocate-v4 --shared --app "$APP"
 
 One-time setup in the [WorkOS dashboard](https://dashboard.workos.com), after the Fly setup above. Do every step in the same WorkOS environment. The staging one needs no card, and WorkOS asks you to use the production one for real users. No WorkOS API key is needed.
 
+These steps follow the WorkOS docs and haven't been tried yet. Two things the docs don't confirm are marked below.
+
 1. **Authorization → Permissions**: create a permission with the slug `lab:read`.
 2. **Connect → Configuration**:
    - Turn on Dynamic Client Registration.
    - Add the Resource Indicator `https://<app name>.fly.dev/mcp`, exactly.
    - Under **MCP → Default scopes**, select **Configure**, then `lab:read`, then save.
-3. Tell CI about it. The AuthKit domain is in the dashboard's **Domains** section. Nobody is allowed in yet:
+3. Tell CI about it. The AuthKit domain looks like `<name>.authkit.app`, and should be in the dashboard's **Domains** section (not confirmed: the docs mention that section only for custom domains). Nobody is allowed in yet:
 
    ```bash
    gh variable set DESK_AUTH_ISSUER --body https://<name>.authkit.app
    gh secret set DESK_ALLOWED_USERS --body nobody-yet
    gh variable delete DESK_AUTH    # only if you had set it to off
-   gh run rerun "$(gh run list --workflow CI --branch main --limit 1 --json databaseId --jq '.[0].databaseId')"
+   gh workflow run CI --ref main
    ```
 
 4. When that run has deployed, start the agent. Sign up in the browser it opens:
@@ -218,18 +224,20 @@ One-time setup in the [WorkOS dashboard](https://dashboard.workos.com), after th
    uv run oncall --desk https://<app name>.fly.dev/mcp --incident INC-1
    ```
 
-   The Desk refuses you, and the message has your user id: `user_... is not on this Desk's allowlist`.
-5. In the dashboard's **Authentication** section, turn off **Sign up**. To let in someone else later, invite them from **Users → Invites**, then add their id in the same way as yours.
+   The Desk refuses you, and the message has your user id: `user_... is not on this Desk's allowlist`. If that was the wrong account, clear the browser's cookies for the AuthKit domain and run the command again with `--new-login`.
+
+   If AuthKit rejects the redirect address instead, that is the other unconfirmed point: the agent uses `http://127.0.0.1` with a port that varies. The docs allow that address for native clients, but don't say that any port will do.
+5. In the dashboard's **Authentication** section, turn off **Sign up**. Then look in **Users** for anybody you don't know, who may have signed up while it was on, and delete them. The Desk refuses them either way. To let in someone else later, invite them from **Users → Invites**, then add their id in the same way as yours.
 6. Allow yourself in, and deploy again:
 
    ```bash
    gh secret set DESK_ALLOWED_USERS --body user_...    # comma-separated if there are several
-   gh run rerun "$(gh run list --workflow CI --branch main --limit 1 --json databaseId --jq '.[0].databaseId')"
+   gh workflow run CI --ref main
    ```
 
 7. When that has deployed, run the command from step 4 again. It should end in a Finding.
 
-To shut someone out, take their id out of `DESK_ALLOWED_USERS` and deploy.
+To shut someone out, set `DESK_ALLOWED_USERS` again without their id and run `gh workflow run CI --ref main`. They are shut out once that run has deployed, not before.
 
 ### Size and cost
 

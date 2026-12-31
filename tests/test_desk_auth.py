@@ -19,6 +19,7 @@ from mcp import Client
 from mcp.client.oauth import BearerAuth
 from mcp.server.mcpserver import MCPServer
 
+from ops_desk.desk import access_tokens
 from ops_desk.desk import app as desk_app
 from ops_desk.desk.access_tokens import (
     FETCH_AT_MOST_EVERY_SECONDS,
@@ -230,6 +231,8 @@ BAD_TOKENS: dict[str, Callable[[FakeIssuer], str]] = {
     "not valid yet": lambda i: i.token(nbf=_from_now(LEEWAY_SECONDS + 60)),
     "issued in the future": lambda i: i.token(iat=_from_now(LEEWAY_SECONDS + 60)),
     "no user": lambda i: i.token(sub=None),
+    "no client": lambda i: i.token(client_id=None),
+    "a client that is not a string": lambda i: i.token(client_id=123),
     "an AuthKit agent": lambda i: i.token(sub_profile="ai_agent"),
     "alg none": lambda i: jwt.encode(i.claims(), "", algorithm="none", headers={"kid": i.key_id}),
     "HMAC with the public key": _hmac_with_the_public_key,
@@ -344,6 +347,35 @@ async def test_failed_fetches_are_limited_too_and_let_nobody_in() -> None:
         issuer.jwks_status = 200
         clock.now += FETCH_AT_MOST_EVERY_SECONDS
         assert await keys.get(issuer.key_id)
+
+
+async def test_a_key_newer_than_the_last_fetch_is_a_503_until_the_next_one(
+    desk: tuple[str, FakeIssuer],
+) -> None:
+    # A 401 would send the client off to log in again, for a token that is fine.
+    url, issuer = desk
+    assert (await post(url, issuer.token())).status_code == 200
+    issuer.rotate_key()
+    long_ago = _from_now(-LEEWAY_SECONDS - 60)
+    for _ in range(5):
+        assert (await post(url, issuer.token())).status_code == 503
+        # The Desk has looked since this one was signed, so its key isn't AuthKit's.
+        assert (await post(url, issuer.token(iat=long_ago))).status_code == 401
+        assert (await post(url, issuer.token(iat="now"))).status_code == 401
+    assert issuer.jwks_fetches == 1
+
+
+async def test_keys_that_trickle_in_do_not_hold_callers_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(access_tokens, "FETCH_TIMEOUT_SECONDS", 0.5)
+    async with running_issuer("https://desk.example/mcp") as issuer:
+        issuer.jwks_takes_seconds = 4
+        keys = SigningKeys(f"{issuer.url}/oauth2/jwks")
+        started_at = time.monotonic()
+        with pytest.raises(RefusedError):
+            await keys.get(issuer.key_id)
+        assert time.monotonic() - started_at < 2
 
 
 async def test_keys_outlive_a_short_outage_but_not_a_long_one() -> None:

@@ -12,6 +12,10 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # `gh workflow run CI --ref main` deploys main again, after the same gates, so
+  # that a changed setting takes effect without a merge. From any other branch it
+  # only runs the gates.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -155,13 +159,16 @@ jobs:
           docker logs public || true
           docker logs authed || true
 
-  # Every merge to main deploys, once every job above has passed. The FLY_APP
+  # Every merge to main deploys, and so does running this workflow by hand on
+  # main, once every job above has passed. The FLY_APP
   # repository variable is the switch: until it is set (README, "Deploy to
   # Fly.io") this job shows as skipped. With it set, a missing FLY_API_TOKEN
   # secret fails the job.
   deploy:
     needs: [checks, gitleaks, image]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FLY_APP != ''
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && vars.FLY_APP != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # One deploy at a time, and never cancelled halfway.

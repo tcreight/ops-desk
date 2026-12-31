@@ -120,6 +120,9 @@ async def test_the_login_is_kept_for_the_next_run_where_only_this_user_can_read_
     # As if something else had made it, open to everyone.
     directory.mkdir(parents=True)
     directory.chmod(0o755)
+    # SQLite takes an empty file for a new database.
+    (directory / "oauth.sqlite3").touch()
+    (directory / "oauth.sqlite3").chmod(0o644)
     for _ in range(2):
         use_script(monkeypatch, ScriptedModel(SAMPLE_SCRIPT))
         assert await oncall("--desk", url) == 0
@@ -161,7 +164,10 @@ async def test_an_account_authkit_does_not_know_cannot_log_in(
 
 
 async def test_an_account_that_is_not_allowlisted_is_told_so(
-    desk: tuple[str, FakeIssuer], browser: Browser, capsys: pytest.CaptureFixture[str]
+    desk: tuple[str, FakeIssuer],
+    browser: Browser,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
 ) -> None:
     # AuthKit lets it in, as if sign-up had been left open. The Desk doesn't.
     url, issuer = desk
@@ -169,7 +175,110 @@ async def test_an_account_that_is_not_allowlisted_is_told_so(
     assert await oncall("--desk", url) == 2
     error = capsys.readouterr().err
     assert "user_stranger is not on this Desk's allowlist" in error
+    # The Desk was reached, so don't say otherwise.
+    assert f"the Desk at {url} refused this login" in error
+    assert "can't reach" not in error
+    assert "--new-login" in error
+    assert str(tmp_path / "state" / "ops-desk") in error
     assert_no_secret_in(error, issuer)
+
+
+async def test_a_new_login_replaces_a_refused_one(
+    desk: tuple[str, FakeIssuer], browser: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url, issuer = desk
+    issuer.user = "user_stranger"
+    assert await oncall("--desk", url) == 2
+    # Now another account is logged in to AuthKit. The kept login is still the
+    # old one, and only the person can know that it's the wrong one.
+    issuer.user = "user_allowed"
+    assert await oncall("--desk", url) == 2
+    assert len(browser.opened) == 1
+
+    use_script(monkeypatch, ScriptedModel(SAMPLE_SCRIPT))
+    assert await oncall("--desk", url, "--new-login") == 0
+    assert len(browser.opened) == 2
+    # And that one is kept.
+    use_script(monkeypatch, ScriptedModel(SAMPLE_SCRIPT))
+    assert await oncall("--desk", url) == 0
+    assert len(browser.opened) == 2
+
+
+async def test_a_new_login_leaves_other_desks_alone(
+    desk: tuple[str, FakeIssuer], browser: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url, _ = desk
+    lab = SimulatedLab(load_scenario(SCENARIOS / "failing-disk.yaml"))
+    async with running_desk_with_auth(lab) as (other_url, _):
+        for arguments in (["--desk", url], ["--desk", other_url, "--new-login"], ["--desk", url]):
+            use_script(monkeypatch, ScriptedModel(SAMPLE_SCRIPT))
+            assert await oncall(*arguments) == 0
+    assert len(browser.opened) == 2
+
+
+@pytest.mark.parametrize("why", ["nobody at the terminal", "a token in the environment"])
+async def test_a_new_login_that_cannot_happen_forgets_nothing(
+    why: str,
+    desk: tuple[str, FakeIssuer],
+    browser: Browser,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    url, issuer = desk
+    use_script(monkeypatch, ScriptedModel(SAMPLE_SCRIPT))
+    assert await oncall("--desk", url) == 0
+    with monkeypatch.context() as patch:
+        if why == "nobody at the terminal":
+            patch.setattr(cli, "_at_a_terminal", lambda: False)
+        else:
+            patch.setenv(TOKEN_VARIABLE, issuer.token())
+        assert await oncall("--desk", url, "--new-login") == 2
+    assert "--new-login" in capsys.readouterr().err
+    use_script(monkeypatch, ScriptedModel(SAMPLE_SCRIPT))
+    assert await oncall("--desk", url) == 0
+    assert len(browser.opened) == 1
+
+
+@pytest.mark.parametrize("arguments", [[], ["--new-login"]])
+async def test_logins_that_cannot_be_read_name_the_directory(
+    arguments: list[str],
+    desk: tuple[str, FakeIssuer],
+    browser: Browser,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "state" / "ops-desk"
+    directory.mkdir(parents=True)
+    (directory / "oauth.sqlite3").write_bytes(b"not a database" * 500)
+    assert await oncall("--desk", desk[0], *arguments) == 2
+    error = capsys.readouterr().err
+    assert f"the logins kept in {directory} can't be used" in error
+    assert "delete that directory" in error
+
+
+async def test_a_desk_that_cannot_check_tokens_was_still_reached(
+    desk: tuple[str, FakeIssuer], browser: Browser, capsys: pytest.CaptureFixture[str]
+) -> None:
+    url, issuer = desk
+    issuer.jwks_status = 500
+    assert await oncall("--desk", url) == 2
+    error = capsys.readouterr().err
+    assert f"the Desk at {url} refused: The Desk can't check tokens" in error
+    # Another login wouldn't help.
+    assert "--new-login" not in error
+
+
+async def test_a_refused_environment_token_says_where_it_came_from(
+    desk: tuple[str, FakeIssuer],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    url, issuer = desk
+    monkeypatch.setenv(TOKEN_VARIABLE, issuer.token(sub="user_stranger"))
+    assert await oncall("--desk", url) == 2
+    error = capsys.readouterr().err
+    assert f"allowlist. The token came from {TOKEN_VARIABLE}." in error
+    assert "--new-login" not in error
 
 
 @pytest.mark.parametrize("broken", ["registration", "default scope"])
@@ -333,7 +442,7 @@ def assert_record_was_kept(captured: str, reason: str) -> None:
     assert f"No Finding: the login to the Desk at {reason}" in captured
     # get_incident, the first turn's three calls and the one that failed.
     assert "Tool calls:    5" in captured
-    assert "Cost:          $0.0195" in captured or "Cost:" in captured
+    assert "Cost:          $0.0292" in captured
 
 
 async def test_a_login_that_cannot_be_renewed_keeps_the_record(
