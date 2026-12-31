@@ -100,7 +100,8 @@ class TimeToDiagnose(_Record):
 class Investigation(_Record):
     """One run of the On-call agent on one Incident.
 
-    It ends in a Finding or in a failure, never both. A failed Investigation is
+    Its first tool call is the one that read the Incident. It ends in a Finding
+    or in a failure, never both. A failed Investigation is
     still a record, because its tool calls and tokens were spent all the same.
     """
 

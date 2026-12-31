@@ -23,11 +23,6 @@ THINKING = {"type": "thinking", "thinking": "", "signature": "signed"}
 TOOL_USE = {"type": "tool_use", "id": "toolu_1", "name": "get_host", "input": {"name": "pve-1"}}
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 def message(
     *content: dict[str, Any], stop_reason: str = "end_turn", **extra: Any
 ) -> dict[str, Any]:
@@ -76,11 +71,11 @@ class Api:
         return ClaudeModel("claude-sonnet-5-5", FAKE_KEY, client_answering(self.handle)).start(
             system="the prompt",
             tools=[ToolSpec("get_host", "Get one host.", SCHEMA)],
-            answer_schema=SCHEMA,
+            output_schema=SCHEMA,
         )
 
 
-async def test_the_request_carries_the_prompt_tools_and_answer_schema() -> None:
+async def test_the_request_carries_the_prompt_tools_and_output_schema() -> None:
     api = Api(message(text("{}")))
     await api.start().send(text="investigate")
     (request,) = api.requests
@@ -165,10 +160,57 @@ async def test_an_early_stop_is_explained(
     assert turn.cut_short == expected
 
 
+async def test_the_finding_is_read_from_the_last_text_block() -> None:
+    turn = await Api(message(text("Done."), text('{"a": 1}'))).start().send(text="investigate")
+    assert turn.text == '{"a": 1}'
+
+
+@pytest.mark.parametrize(
+    ("category", "output", "billed"),
+    [
+        ("cyber", [], False),
+        ("cryptanalysis", [], False),
+        ("general_harms", [], False),
+        (None, [], False),
+        ("bio", [], True),
+        ("frontier_llm", [], True),
+        ("reasoning_extraction", [], True),
+        ("a_future_category", [], True),
+        # Once there is output, every category is billed.
+        ("cyber", [text("Looking")], True),
+        (None, [text("Looking")], True),
+    ],
+)
+async def test_only_some_refusals_are_billed(
+    category: str | None, output: list[dict[str, Any]], billed: bool
+) -> None:
+    details = {"type": "refusal", "category": category, "explanation": None}
+    api = Api(message(*output, stop_reason="refusal", stop_details=details))
+    assert (await api.start().send(text="investigate")).billed is billed
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx2.Response(200, html="<html>Sign in to the network</html>"),
+        httpx2.Response(200, content=b'{"id": ', headers={"content-type": "application/json"}),
+        httpx2.Response(200, content=b'"\xff', headers={"content-type": "application/json"}),
+        httpx2.Response(200, content=b"", headers={"content-type": "application/json"}),
+        httpx2.Response(200, json={}),
+        httpx2.Response(200, json=[]),
+        httpx2.Response(200, json={**message(), "usage": None}),
+    ],
+    ids=["html", "cut-off-json", "not-utf-8", "empty", "no-fields", "a-list", "no-usage"],
+)
+async def test_an_unreadable_success_is_a_failure_not_a_crash(response: httpx2.Response) -> None:
+    failure = await failure_from(lambda _: response)
+    assert failure == "the model API sent a response the agent can't read"
+
+
 async def failure_from(handler: Callable[[httpx2.Request], httpx2.Response]) -> str:
     model = ClaudeModel("claude-nope", FAKE_KEY, client_answering(handler))
     with pytest.raises(InvestigationStoppedError) as raised:
-        await model.start(system="", tools=[], answer_schema=SCHEMA).send(text="go")
+        await model.start(system="", tools=[], output_schema=SCHEMA).send(text="go")
     return str(raised.value)
 
 

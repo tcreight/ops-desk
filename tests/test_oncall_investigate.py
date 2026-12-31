@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 from collections.abc import AsyncIterator, Mapping
@@ -23,7 +24,7 @@ from ops_desk.oncall.investigate import investigate
 from ops_desk.oncall.model import ModelTurn, ToolSpec
 from ops_desk.oncall.prices import cost_usd
 from ops_desk.oncall.prompt import LIMIT_REACHED_NOTE, NOT_RUN, SYSTEM_PROMPT
-from ops_desk.oncall.records import Finding, Incident, Investigation, TokenUsage
+from ops_desk.oncall.records import Finding, Investigation, TokenUsage
 from ops_desk.oncall.report import render
 from tests.scripted_model import (
     DEFAULT_USAGE,
@@ -41,25 +42,34 @@ README = Path(__file__).resolve().parent.parent / "README.md"
 
 
 @pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
-@pytest.fixture
 async def desk() -> AsyncIterator[DeskConnection]:
     lab = SimulatedLab(load_scenario(SCENARIOS / "failing-disk.yaml"))
     async with running_desk(lab) as url, connect_to_desk(url) as connected:
         yield connected
 
 
+class IncidentOnlyDesk:
+    """Gives the Incident, then does whatever the test needs."""
+
+    tools: tuple[ToolSpec, ...] = ()
+
+    async def call(self, name: str, arguments: Mapping[str, Any]) -> ToolOutcome:
+        if name == "get_incident":
+            incident = {"id": "INC-1", "summary": "slow", "fired_at": "2026-12-01T01:30:00Z"}
+            return ToolOutcome(json.dumps(incident), is_error=False)
+        return await self.after_the_incident()
+
+    async def after_the_incident(self) -> ToolOutcome:
+        raise NotImplementedError
+
+
 async def run(
     desk: DeskConnection, model: ScriptedModel, max_tool_calls: int = 30
 ) -> Investigation:
-    incident = await desk.get_incident("INC-1")
     # Each reading of this clock is a quarter of a second after the last.
     ticks = itertools.count(step=0.25)
     return await investigate(
-        incident, desk, model, AgentConfig(max_tool_calls=max_tool_calls), lambda: next(ticks)
+        "INC-1", desk, model, AgentConfig(max_tool_calls=max_tool_calls), lambda: next(ticks)
     )
 
 
@@ -72,17 +82,20 @@ async def test_an_investigation_records_everything_it_did(desk: DeskConnection) 
     assert investigation.model == "claude-sonnet-5-5"
     assert investigation.finding == NOTHING_WRONG
     assert investigation.failure is None
-    first, second = investigation.tool_calls
+    opening, first, second = investigation.tool_calls
+    # Reading the Incident is a tool call like any other.
+    assert (opening.name, opening.arguments) == ("get_incident", {"incident_id": "INC-1"})
+    assert json.loads(opening.result)["id"] == "INC-1"
     assert (first.name, first.arguments, first.is_error) == ("get_host", {"name": "pve-3"}, False)
     assert json.loads(first.result)["address"] == "198.51.100.13"
     assert first.seconds == 0.25
     assert second.name == "list_hosts"
     spent = investigation.time_to_diagnose
-    assert spent.tool_calls == 2
+    assert spent.tool_calls == 3
     assert spent.tokens == DEFAULT_USAGE + DEFAULT_USAGE + DEFAULT_USAGE
     assert spent.cost_usd == cost_usd("claude-sonnet-5-5", spent.tokens)
     # Start, two readings per tool call, end.
-    assert spent.wall_seconds == 1.25
+    assert spent.wall_seconds == 1.75
 
 
 async def test_the_model_gets_the_prompt_the_incident_and_the_desks_tools(
@@ -91,11 +104,12 @@ async def test_the_model_gets_the_prompt_the_incident_and_the_desks_tools(
     model = ScriptedModel([concludes()])
     await run(desk, model, max_tool_calls=7)
     assert model.system == SYSTEM_PROMPT
+    assert model.output_schema == Finding.model_json_schema()
     assert {tool.name for tool in model.tools} >= {"get_incident", "search_logs", "list_hosts"}
     opening = model.sent[0].text
     assert opening is not None
     assert "pve-3 disk I/O latency above 200 ms" in opening
-    assert "at most 7 tool calls" in opening
+    assert "at most 6 tool calls" in opening
 
 
 async def test_several_tool_calls_in_one_turn_are_answered_together(desk: DeskConnection) -> None:
@@ -114,7 +128,7 @@ async def test_a_tool_error_goes_back_to_the_model_as_an_error(desk: DeskConnect
     (reply,) = model.sent[1].tool_replies
     assert reply.is_error
     assert "host 'pve-9' is not modeled" in reply.text
-    assert investigation.tool_calls[0].is_error
+    assert investigation.tool_calls[1].is_error
     assert investigation.finding is not None
 
 
@@ -128,7 +142,7 @@ async def test_a_tool_that_does_not_exist_is_an_error_the_model_can_correct(
     assert "There is no tool 'restart_container'" in reply.text
     assert "list_hosts" in reply.text
     # It counts, so a model that only invents tools still runs out.
-    assert investigation.time_to_diagnose.tool_calls == 1
+    assert investigation.time_to_diagnose.tool_calls == 2
 
 
 # --- The tool-call limit ------------------------------------------------------
@@ -137,8 +151,8 @@ async def test_a_tool_that_does_not_exist_is_an_error_the_model_can_correct(
 async def test_running_out_of_tool_calls_still_ends_in_a_finding(desk: DeskConnection) -> None:
     host = ("get_host", {"name": "pve-1"})
     model = ScriptedModel([asks(host), asks(host, host, host), concludes()])
-    investigation = await run(desk, model, max_tool_calls=2)
-    assert len(investigation.tool_calls) == 2
+    investigation = await run(desk, model, max_tool_calls=3)
+    assert len(investigation.tool_calls) == 3
     last = model.sent[-1]
     # Every request is answered, including those that were never sent.
     assert [reply.text == NOT_RUN for reply in last.tool_replies] == [False, True, True]
@@ -146,27 +160,27 @@ async def test_running_out_of_tool_calls_still_ends_in_a_finding(desk: DeskConne
     assert last.text == LIMIT_REACHED_NOTE
     assert last.may_call_tools is False
     assert investigation.finding == NOTHING_WRONG
-    assert "used all 2 tool calls" in render(investigation)
+    assert "used all 3 tool calls" in render(investigation)
 
 
 async def test_the_model_may_call_tools_until_the_limit(desk: DeskConnection) -> None:
     model = ScriptedModel([asks(("list_hosts", {})), concludes()])
-    investigation = await run(desk, model, max_tool_calls=2)
+    investigation = await run(desk, model, max_tool_calls=3)
     assert [sent.may_call_tools for sent in model.sent] == [True, True]
     assert not investigation.used_every_tool_call
 
 
 async def test_asking_for_tools_after_the_limit_is_a_failure(desk: DeskConnection) -> None:
     call = asks(("list_hosts", {}))
-    investigation = await run(desk, ScriptedModel([call, call]), max_tool_calls=1)
+    investigation = await run(desk, ScriptedModel([call, call]), max_tool_calls=2)
     assert investigation.finding is None
     assert investigation.failure == "the model kept asking for tools after the tool-call limit"
-    assert len(investigation.tool_calls) == 1
+    assert len(investigation.tool_calls) == 2
 
 
 def test_the_limit_must_allow_a_tool_call() -> None:
-    with pytest.raises(ValueError, match="at least 1"):
-        AgentConfig(max_tool_calls=0)
+    with pytest.raises(ValueError, match="at least 2"):
+        AgentConfig(max_tool_calls=1)
 
 
 # --- Ending without a Finding -------------------------------------------------
@@ -176,7 +190,7 @@ async def test_a_turn_cut_short_runs_none_of_its_tool_calls(desk: DeskConnection
     cut = ModelTurn("", DEFAULT_USAGE, asks(("list_hosts", {})).tool_requests, cut_short="cut off")
     investigation = await run(desk, ScriptedModel([cut]))
     assert investigation.failure == "cut off"
-    assert investigation.tool_calls == ()
+    assert [call.name for call in investigation.tool_calls] == ["get_incident"]
     # The tokens were still spent.
     assert investigation.time_to_diagnose.tokens == DEFAULT_USAGE
 
@@ -185,7 +199,7 @@ async def test_losing_the_model_keeps_the_record_so_far(desk: DeskConnection) ->
     script = [asks(("list_hosts", {})), InvestigationStoppedError("couldn't reach the model API")]
     investigation = await run(desk, ScriptedModel(script))
     assert investigation.failure == "couldn't reach the model API"
-    assert len(investigation.tool_calls) == 1
+    assert len(investigation.tool_calls) == 2
     assert investigation.time_to_diagnose.tokens == DEFAULT_USAGE
 
 
@@ -199,7 +213,7 @@ async def test_losing_the_model_keeps_the_record_so_far(desk: DeskConnection) ->
         ('{"evidence": [], "diagnosis": "x"}', "recommended_actions: Field required"),
     ],
 )
-async def test_an_answer_that_is_not_a_finding_is_a_failure(
+async def test_a_last_turn_that_is_not_a_finding_is_a_failure(
     desk: DeskConnection, answer: str, problem: str
 ) -> None:
     investigation = await run(desk, ScriptedModel([ModelTurn(answer, DEFAULT_USAGE)]))
@@ -208,20 +222,41 @@ async def test_an_answer_that_is_not_a_finding_is_a_failure(
     assert problem in investigation.failure
 
 
-async def test_a_desk_lost_part_way_keeps_the_record_so_far() -> None:
-    class LostDesk:
-        tools: tuple[ToolSpec, ...] = ()
+async def test_an_interrupted_tool_call_is_still_recorded() -> None:
+    class SlowDesk(IncidentOnlyDesk):
+        async def after_the_incident(self) -> ToolOutcome:
+            await asyncio.sleep(30)
+            raise AssertionError("not reached")
 
-        async def call(self, name: str, arguments: Mapping[str, Any]) -> ToolOutcome:
+    model = ScriptedModel([asks(("list_hosts", {}))])
+    task = asyncio.create_task(investigate(None, SlowDesk(), model, AgentConfig()))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    investigation = await task
+    assert investigation.failure == "interrupted before it finished"
+    assert [(call.name, call.result) for call in investigation.tool_calls][1:] == [
+        ("list_hosts", "interrupted")
+    ]
+    assert investigation.time_to_diagnose.tokens == DEFAULT_USAGE
+
+
+async def test_an_unbilled_turn_is_counted_but_costs_nothing(desk: DeskConnection) -> None:
+    refused = ModelTurn("", DEFAULT_USAGE, cut_short="refused", billed=False)
+    investigation = await run(desk, ScriptedModel([asks(("list_hosts", {})), refused]))
+    spent = investigation.time_to_diagnose
+    assert spent.tokens == DEFAULT_USAGE + DEFAULT_USAGE
+    assert spent.cost_usd == cost_usd("claude-sonnet-5-5", DEFAULT_USAGE)
+
+
+async def test_a_desk_lost_part_way_keeps_the_record_so_far() -> None:
+    class LostDesk(IncidentOnlyDesk):
+        async def after_the_incident(self) -> ToolOutcome:
             raise InvestigationStoppedError("the Desk stopped answering")
 
-    incident = Incident.model_validate(
-        {"id": "INC-1", "summary": "slow", "fired_at": "2026-12-01T01:30:00Z"}
-    )
     model = ScriptedModel([asks(("list_hosts", {}), ("list_hosts", {}))])
-    investigation = await investigate(incident, LostDesk(), model, AgentConfig())
+    investigation = await investigate(None, LostDesk(), model, AgentConfig())
     assert investigation.failure == "the Desk stopped answering"
-    (call,) = investigation.tool_calls
+    _, call = investigation.tool_calls
     assert call.is_error
 
 

@@ -14,6 +14,7 @@ from ops_desk.oncall.config import (
     DEFAULT_DESK_URL,
     DEFAULT_MAX_TOOL_CALLS,
     DEFAULT_MODEL,
+    MIN_TOOL_CALLS,
     AgentConfig,
 )
 from ops_desk.oncall.desk_client import connect_to_desk
@@ -25,6 +26,8 @@ from ops_desk.oncall.report import render
 
 EXIT_NO_FINDING = 1
 EXIT_NOT_STARTED = 2
+# What a shell reports for a command stopped with Ctrl-C.
+EXIT_INTERRUPTED = 130
 
 
 @dataclass(frozen=True)
@@ -37,8 +40,8 @@ class OncallArgs:
 
 def _tool_call_limit(text: str) -> int:
     limit = int(text)
-    if limit < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
+    if limit < MIN_TOOL_CALLS:
+        raise argparse.ArgumentTypeError(f"must be at least {MIN_TOOL_CALLS}")
     return limit
 
 
@@ -63,7 +66,7 @@ def parse_args(argv: Sequence[str] | None = None) -> OncallArgs:
         "--max-tool-calls",
         type=_tool_call_limit,
         default=DEFAULT_MAX_TOOL_CALLS,
-        help="most tool calls the agent may make (default: %(default)s)",
+        help="most tool calls the agent may make, including the one that reads the Incident (default: %(default)s)",
     )
     namespace = parser.parse_args(argv)
     # argparse hands back untyped attributes; copy them into a typed record.
@@ -77,22 +80,24 @@ def parse_args(argv: Sequence[str] | None = None) -> OncallArgs:
     )
 
 
-async def run(args: OncallArgs, model: Model) -> Investigation:
+async def investigate_on_desk(args: OncallArgs, model: Model) -> Investigation:
     async with connect_to_desk(args.desk_url) as desk:
-        # The agent fetches the Incident to start from. It isn't one of the
-        # model's tool calls, so it doesn't count towards Time to diagnose.
-        incident = await desk.get_incident(args.incident_id)
-        return await investigate(incident, desk, model, args.config)
+        return await investigate(args.incident_id, desk, model, args.config)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     try:
         model = ClaudeModel(args.config.model, api_key_from(os.environ))
-        investigation = asyncio.run(run(args, model))
+        investigation = asyncio.run(investigate_on_desk(args, model))
     except CannotInvestigateError as error:
         sys.stderr.write(f"oncall: {error}\n")
         raise SystemExit(EXIT_NOT_STARTED) from error
+    except KeyboardInterrupt as error:
+        # Ctrl-C before there was an Incident to record anything about, or a
+        # second one while the agent was closing its connection.
+        sys.stderr.write("oncall: interrupted\n")
+        raise SystemExit(EXIT_INTERRUPTED) from error
     sys.stdout.write(render(investigation))
     if investigation.finding is None:
         raise SystemExit(EXIT_NO_FINDING)

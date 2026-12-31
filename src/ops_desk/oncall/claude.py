@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from json import JSONDecodeError
 from typing import Any
 
 import anthropic
@@ -24,6 +25,14 @@ API_KEY_VARIABLE = "ANTHROPIC_API_KEY"
 # Room for one turn's thinking plus the Finding, and low enough that the SDK
 # allows it without streaming.
 MAX_OUTPUT_TOKENS = 16_000
+
+_UNREADABLE = "the model API sent a response the agent can't read"
+
+# A refusal before any output is free in these categories, None being a refusal
+# without one. From
+# https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing,
+# read 2026-12-30. A category added later counts as billed until it's listed.
+_UNBILLED_REFUSALS = ("cyber", "cryptanalysis", "general_harms", None)
 
 
 def api_key_from(environment: Mapping[str, str]) -> str:
@@ -55,15 +64,15 @@ class ClaudeModel:
         return self._name
 
     def start(
-        self, *, system: str, tools: Sequence[ToolSpec], answer_schema: dict[str, Any]
+        self, *, system: str, tools: Sequence[ToolSpec], output_schema: dict[str, Any]
     ) -> ClaudeConversation:
-        return ClaudeConversation(self._client, self._name, system, tools, answer_schema)
+        return ClaudeConversation(self._client, self._name, system, tools, output_schema)
 
 
 class ClaudeConversation:
     """One conversation. Its history is only ever added to.
 
-    `system`, the tools and the answer schema stay the same on every request.
+    `system`, the tools and the output schema stay the same on every request.
     That keeps the prompt cache warm and earlier thinking blocks valid.
     """
 
@@ -73,7 +82,7 @@ class ClaudeConversation:
         model: str,
         system: str,
         tools: Sequence[ToolSpec],
-        answer_schema: dict[str, Any],
+        output_schema: dict[str, Any],
     ) -> None:
         self._client = client
         self._model = model
@@ -86,7 +95,7 @@ class ClaudeConversation:
             }
             for tool in tools
         ]
-        self._answer_schema = answer_schema
+        self._output_schema = output_schema
         self._messages: list[MessageParam] = []
 
     async def send(
@@ -110,10 +119,11 @@ class ClaudeConversation:
             content.append({"type": "text", "text": text})
         self._messages.append({"role": "user", "content": content})
         response = await self._request(may_call_tools)
+        turn = _turn_from(response)
         # The whole content, not just the text: thinking blocks must go back
         # exactly as they came.
         self._messages.append({"role": "assistant", "content": response.content})
-        return _turn_from(response)
+        return turn
 
     async def _request(self, may_call_tools: bool) -> Message:
         try:
@@ -122,16 +132,21 @@ class ClaudeConversation:
                 max_tokens=MAX_OUTPUT_TOKENS,
                 system=self._system,
                 tools=self._tools,
-                # "none" rather than an empty tool list, which would change the
-                # start of the prompt. Newer models refuse a forced tool call,
-                # so the Finding comes from the output format, not from a tool.
+                # "none" rather than an empty tool list. Either way the history
+                # is no longer read from the cache, but "none" keeps the cached
+                # tools and system prompt, and keeps thinking blocks valid.
+                # Newer models refuse a forced tool call, so the Finding comes
+                # from the output format, not from a tool.
                 tool_choice={"type": "auto"} if may_call_tools else {"type": "none"},
-                output_config={"format": {"type": "json_schema", "schema": self._answer_schema}},
+                output_config={"format": {"type": "json_schema", "schema": self._output_schema}},
                 # Caches up to the newest message, so each turn re-reads the
                 # ones before it at the cache price.
                 cache_control={"type": "ephemeral"},
                 messages=self._messages,
             )
+        except (JSONDecodeError, UnicodeDecodeError) as error:
+            # A 200 whose body is broken. The SDK lets these through as they are.
+            raise InvestigationStoppedError(_UNREADABLE) from error
         except anthropic.AuthenticationError as error:
             raise InvestigationStoppedError(
                 f"Anthropic rejected the API key in {API_KEY_VARIABLE}"
@@ -155,8 +170,20 @@ class ClaudeConversation:
 
 
 def _turn_from(response: Message) -> ModelTurn:
+    try:
+        return _read_turn(response)
+    except (AttributeError, TypeError, ValueError) as error:
+        # The SDK doesn't check a 200 against its types: an HTML page arrives
+        # as a string, and missing fields as None.
+        raise InvestigationStoppedError(_UNREADABLE) from error
+
+
+def _read_turn(response: Message) -> ModelTurn:
+    texts = [block.text for block in response.content if block.type == "text"]
     return ModelTurn(
-        text="".join(block.text for block in response.content if block.type == "text"),
+        # Claude may write a remark before its structured output, so that is in
+        # the last text block.
+        text=texts[-1] if texts else "",
         usage=_tokens_from(response.usage),
         tool_requests=tuple(
             ToolRequest(block.id, block.name, block.input)
@@ -164,6 +191,7 @@ def _turn_from(response: Message) -> ModelTurn:
             if block.type == "tool_use"
         ),
         cut_short=_why_cut_short(response),
+        billed=_is_billed(response),
     )
 
 
@@ -175,6 +203,14 @@ def _tokens_from(usage: Usage) -> TokenUsage:
         cache_read=usage.cache_read_input_tokens or 0,
         output=usage.output_tokens,
     )
+
+
+def _is_billed(response: Message) -> bool:
+    """Whether Anthropic charges for this turn. Usage is reported either way."""
+    if response.stop_reason != "refusal" or response.content:
+        return True
+    category = response.stop_details.category if response.stop_details is not None else None
+    return category not in _UNBILLED_REFUSALS
 
 
 def _why_cut_short(response: Message) -> str | None:

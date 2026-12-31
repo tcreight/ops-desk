@@ -45,6 +45,8 @@ class ModelTurn:
     # Why the model stopped before finishing its turn, or None if it finished.
     # Nothing in a cut-short turn can be trusted to be complete.
     cut_short: str | None = None
+    # False when the provider reports the turn's tokens but doesn't charge for them.
+    billed: bool = True
 
 
 class ModelConversation(Protocol):
@@ -67,7 +69,7 @@ class Model(Protocol):
     def name(self) -> str: ...
 
     def start(
-        self, *, system: str, tools: Sequence[ToolSpec], answer_schema: dict[str, Any]
+        self, *, system: str, tools: Sequence[ToolSpec], output_schema: dict[str, Any]
     ) -> ModelConversation:
-        """Begin a conversation whose final answer is JSON matching `answer_schema`."""
+        """Begin a conversation whose last turn is JSON matching `output_schema`."""
         ...

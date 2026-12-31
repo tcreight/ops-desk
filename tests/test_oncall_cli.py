@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import AsyncIterator
+import os
+import signal
+import threading
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from importlib.metadata import entry_points
 from pathlib import Path
 
 import anyio
 import pytest
 from anyio.abc import TaskStatus
+from anyio.from_thread import start_blocking_portal
 from mcp.types import Tool, ToolAnnotations
 
 from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, load_scenario
@@ -19,14 +24,12 @@ from ops_desk.oncall.claude import ClaudeModel
 from ops_desk.oncall.config import AgentConfig
 from ops_desk.oncall.desk_client import connect_to_desk, read_only_tools
 from ops_desk.oncall.errors import InvestigationStoppedError
+from ops_desk.oncall.model import ModelTurn, ToolReply
 from tests.scripted_model import NOTHING_WRONG, SAMPLE_SCRIPT, ScriptedModel
 from tests.test_desk_mcp import running_desk
-from tests.test_oncall_claude import TOOL_USE, Api, client_answering, message, text
+from tests.test_oncall_claude import FAKE_KEY, TOOL_USE, Api, client_answering, message, text
 
 pytestmark = pytest.mark.anyio
-
-# Shaped like nothing real, so the secret scanner stays quiet.
-FAKE_KEY = "not-a-real-key"
 
 TWO_INCIDENTS = """\
 name: two-incidents
@@ -36,11 +39,6 @@ incidents:
   - {id: INC-1, summary: pve-1 is slow, fired_at: 2026-12-01T02:00:00Z, subject: pve-1}
   - {id: INC-2, summary: nas-1 is slow, fired_at: 2026-12-01T02:30:00Z, subject: nas-1}
 """
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
 
 
 @pytest.fixture(autouse=True)
@@ -94,7 +92,7 @@ def test_the_model_and_the_tool_call_limit_are_config() -> None:
     assert args.config == AgentConfig(model="claude-opus-5-5", max_tool_calls=5)
 
 
-@pytest.mark.parametrize("limit", ["0", "-1", "many"])
+@pytest.mark.parametrize("limit", ["1", "-1", "many"])
 def test_a_useless_tool_call_limit_is_refused(limit: str) -> None:
     with pytest.raises(SystemExit) as raised:
         cli.parse_args(["--max-tool-calls", limit])
@@ -110,7 +108,7 @@ async def test_one_command_prints_a_finding_and_time_to_diagnose(
     assert "The disk sda in pve-3 is failing." in out
     assert "## Recommended actions\n\n1. Check" in out
     time_to_diagnose = out.split("# Time to diagnose")[1]
-    assert "Tool calls:    5" in time_to_diagnose
+    assert "Tool calls:    6" in time_to_diagnose
     assert "Input tokens:  25,309" in time_to_diagnose
     assert "Output tokens: 1,170" in time_to_diagnose
     assert "Cost:          $0.0428" in time_to_diagnose
@@ -138,7 +136,7 @@ async def test_the_real_adapter_runs_end_to_end_and_never_shows_the_key(
 async def test_the_record_never_holds_the_key(desk_url: str) -> None:
     api = Api(message(text(NOTHING_WRONG.model_dump_json())))
     model = ClaudeModel("claude-sonnet-5-5", FAKE_KEY, client_answering(api.handle))
-    investigation = await cli.run(cli.parse_args(["--desk", desk_url]), model)
+    investigation = await cli.investigate_on_desk(cli.parse_args(["--desk", desk_url]), model)
     assert FAKE_KEY not in investigation.model_dump_json()
     assert FAKE_KEY not in repr(investigation)
 
@@ -152,6 +150,64 @@ async def test_a_failed_investigation_exits_1_and_still_reports_its_cost(
     out = capsys.readouterr().out
     assert "No Finding: couldn't reach the model API" in out
     assert "Cost:          $0.0134" in out
+
+
+def interrupt_in(seconds: float) -> None:
+    threading.Timer(seconds, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+
+
+@contextmanager
+def desk_in_a_thread() -> Generator[str]:
+    """A Desk outside the test's thread. Ctrl-C needs the command in the main one."""
+    lab = SimulatedLab(load_scenario(SCENARIOS / "failing-disk.yaml"))
+    with (
+        start_blocking_portal() as portal,
+        portal.wrap_async_context_manager(running_desk(lab)) as url,
+    ):
+        yield url
+
+
+def test_ctrl_c_during_a_model_call_prints_the_record(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class SlowSecondTurn(ScriptedModel):
+        async def send(
+            self,
+            *,
+            tool_replies: Sequence[ToolReply] = (),
+            text: str | None = None,
+            may_call_tools: bool = True,
+        ) -> ModelTurn:
+            if tool_replies:
+                interrupt_in(0.1)
+                await anyio.sleep(30)
+            return await super().send(text=text)
+
+    use_script(monkeypatch, SlowSecondTurn(SAMPLE_SCRIPT))
+    with desk_in_a_thread() as url, pytest.raises(SystemExit) as raised:
+        cli.main(["--desk", url])
+    assert raised.value.code == 1
+    captured = capsys.readouterr()
+    assert "No Finding: interrupted before it finished" in captured.out
+    assert "Tool calls:    4" in captured.out
+    assert "Cost:          $0.0134" in captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_ctrl_c_before_the_incident_is_read_is_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    @asynccontextmanager
+    async def never_connects(url: str) -> AsyncGenerator[None]:
+        interrupt_in(0.1)
+        await anyio.sleep(30)
+        yield
+
+    monkeypatch.setattr(cli, "connect_to_desk", never_connects)
+    with pytest.raises(SystemExit) as raised:
+        cli.main([])
+    assert raised.value.code == 130
+    assert capsys.readouterr().err == "oncall: interrupted\n"
 
 
 # --- Not starting at all: exit 2, one line on stderr, no model call -----------

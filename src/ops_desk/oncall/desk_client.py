@@ -11,11 +11,9 @@ from typing import Any, Protocol
 from mcp import Client
 from mcp.shared.exceptions import ConnectionClosedError, MCPError, RequestTimeoutError
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import ValidationError
 
 from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
 from ops_desk.oncall.model import ToolSpec
-from ops_desk.oncall.records import Incident
 
 READ_TIMEOUT_SECONDS = 30
 
@@ -78,23 +76,6 @@ class DeskConnection:
         except MCPError as error:
             return ToolOutcome(str(error), True)
         return ToolOutcome(_text_of(result), bool(result.is_error))
-
-    async def get_incident(self, incident_id: str | None) -> Incident:
-        """The Incident to investigate. Without an id, the Desk's only one."""
-        arguments = {} if incident_id is None else {"incident_id": incident_id}
-        try:
-            outcome = await self.call("get_incident", arguments)
-        except InvestigationStoppedError as error:
-            raise CannotInvestigateError(str(error)) from error
-        if outcome.is_error:
-            # The Desk's own message lists the ids that would have worked.
-            raise CannotInvestigateError(f"the Desk gave no Incident: {outcome.text}")
-        try:
-            return Incident.model_validate_json(outcome.text)
-        except ValidationError as error:
-            raise CannotInvestigateError(
-                f"the Desk at {self._url} returned an Incident the agent can't read: {error}"
-            ) from error
 
 
 @asynccontextmanager

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
+from typing import Any
 
 from pydantic import ValidationError
 
 from ops_desk.oncall.config import AgentConfig
 from ops_desk.oncall.desk_client import DeskTools, ToolOutcome
-from ops_desk.oncall.errors import InvestigationStoppedError
+from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
 from ops_desk.oncall.model import Model, ModelTurn, ToolReply, ToolRequest
 from ops_desk.oncall.prices import cost_usd
 from ops_desk.oncall.prompt import LIMIT_REACHED_NOTE, NOT_RUN, SYSTEM_PROMPT, opening_message
@@ -26,38 +28,51 @@ type Clock = Callable[[], float]
 
 
 async def investigate(
-    incident: Incident,
+    incident_id: str | None,
     desk: DeskTools,
     model: Model,
     config: AgentConfig,
     clock: Clock = time.monotonic,
 ) -> Investigation:
-    """Run one Investigation. Always returns its record, even when it fails."""
+    """Run one Investigation, starting by reading its Incident from the Desk.
+
+    Without an id, it takes the Desk's only Incident. Raises
+    `CannotInvestigateError` if there is no Incident to investigate. After that
+    it always returns the record, even if the Investigation fails or is
+    cancelled, because the tool calls and tokens were spent either way.
+    """
     started = clock()
-    run = _Run(desk, config.max_tool_calls, clock)
+    progress = _Progress(desk, config.max_tool_calls, clock)
+    incident = await progress.read_incident(incident_id)
     finding: Finding | None = None
     failure: str | None = None
     try:
-        finding = await run.diagnose(incident, model)
+        finding = await progress.diagnose(incident, model)
     except InvestigationStoppedError as error:
         failure = str(error)
+    except asyncio.CancelledError:
+        # Ctrl-C arrives as a cancellation (asyncio.run). Taking it back lets
+        # the record reach the caller.
+        failure = "interrupted before it finished"
+        if (task := asyncio.current_task()) is not None:
+            task.uncancel()
     return Investigation(
         incident=incident,
         model=model.name,
         max_tool_calls=config.max_tool_calls,
-        tool_calls=tuple(run.tool_calls),
+        tool_calls=tuple(progress.tool_calls),
         finding=finding,
         failure=failure,
         time_to_diagnose=TimeToDiagnose(
-            tool_calls=len(run.tool_calls),
-            tokens=run.tokens,
-            cost_usd=cost_usd(model.name, run.tokens),
+            tool_calls=len(progress.tool_calls),
+            tokens=progress.tokens,
+            cost_usd=cost_usd(model.name, progress.billed_tokens),
             wall_seconds=clock() - started,
         ),
     )
 
 
-class _Run:
+class _Progress:
     """What an Investigation has done so far, kept even if it then fails."""
 
     def __init__(self, desk: DeskTools, max_tool_calls: int, clock: Clock) -> None:
@@ -66,23 +81,39 @@ class _Run:
         self._clock = clock
         self.tool_calls: list[ToolCall] = []
         self.tokens = TokenUsage()
+        self.billed_tokens = TokenUsage()
+
+    async def read_incident(self, incident_id: str | None) -> Incident:
+        arguments = {} if incident_id is None else {"incident_id": incident_id}
+        try:
+            outcome = await self._call("get_incident", arguments)
+        except InvestigationStoppedError as error:
+            raise CannotInvestigateError(str(error)) from error
+        if outcome.is_error:
+            # The Desk's own message lists the ids that would have worked.
+            raise CannotInvestigateError(f"the Desk gave no Incident: {outcome.text}")
+        try:
+            return Incident.model_validate_json(outcome.text)
+        except ValidationError as error:
+            raise CannotInvestigateError(
+                f"the Desk returned an Incident the agent can't read: {error}"
+            ) from error
 
     async def diagnose(self, incident: Incident, model: Model) -> Finding:
         conversation = model.start(
             system=SYSTEM_PROMPT,
             tools=self._desk.tools,
-            answer_schema=Finding.model_json_schema(),
+            output_schema=Finding.model_json_schema(),
         )
-        turn = self._count(
-            await conversation.send(text=opening_message(incident, self._max_tool_calls))
-        )
+        tool_calls_left = self._max_tool_calls - len(self.tool_calls)
+        turn = self._count(await conversation.send(text=opening_message(incident, tool_calls_left)))
         while turn.tool_requests:
             if self._at_limit():
                 # It was told to stop and given no tools to call.
                 raise InvestigationStoppedError(
                     "the model kept asking for tools after the tool-call limit"
                 )
-            replies = [await self._answer(request) for request in turn.tool_requests]
+            replies = [await self._reply_to(request) for request in turn.tool_requests]
             # The model always gets one last turn without tools, so running out
             # still ends in a Finding that says what it rests on.
             at_limit = self._at_limit()
@@ -100,34 +131,41 @@ class _Run:
 
     def _count(self, turn: ModelTurn) -> ModelTurn:
         self.tokens += turn.usage
+        if turn.billed:
+            self.billed_tokens += turn.usage
         if turn.cut_short is not None:
             # Checked before its tool requests: they may be cut off too.
             raise InvestigationStoppedError(turn.cut_short)
         return turn
 
-    async def _answer(self, request: ToolRequest) -> ToolReply:
+    async def _reply_to(self, request: ToolRequest) -> ToolReply:
         if self._at_limit():
             # Every request needs a reply, even one that never reached the Desk.
             return ToolReply(request.id, NOT_RUN, is_error=True)
-        started = self._clock()
-        try:
-            outcome = await self._desk.call(request.name, request.arguments)
-        except InvestigationStoppedError as error:
-            self._record(request, ToolOutcome(str(error), is_error=True), started)
-            raise
-        self._record(request, outcome, started)
+        outcome = await self._call(request.name, request.arguments)
         return ToolReply(request.id, outcome.text, outcome.is_error)
 
-    def _record(self, request: ToolRequest, outcome: ToolOutcome, started: float) -> None:
-        self.tool_calls.append(
-            ToolCall(
-                name=request.name,
-                arguments=request.arguments,
-                result=outcome.text,
-                is_error=outcome.is_error,
-                seconds=self._clock() - started,
+    async def _call(self, name: str, arguments: dict[str, Any]) -> ToolOutcome:
+        """Call a Desk tool and record it, whichever way it ends."""
+        started = self._clock()
+        # Stands unless the call finishes, so an interrupted one is recorded too.
+        outcome = ToolOutcome("interrupted", is_error=True)
+        try:
+            outcome = await self._desk.call(name, arguments)
+        except InvestigationStoppedError as error:
+            outcome = ToolOutcome(str(error), is_error=True)
+            raise
+        finally:
+            self.tool_calls.append(
+                ToolCall(
+                    name=name,
+                    arguments=arguments,
+                    result=outcome.text,
+                    is_error=outcome.is_error,
+                    seconds=self._clock() - started,
+                )
             )
-        )
+        return outcome
 
 
 def _read_finding(text: str) -> Finding:
@@ -135,9 +173,9 @@ def _read_finding(text: str) -> Finding:
         return Finding.model_validate_json(text)
     except ValidationError as error:
         problems = "; ".join(
-            f"{'.'.join(str(part) for part in problem['loc']) or 'answer'}: {problem['msg']}"
+            f"{'.'.join(str(part) for part in problem['loc']) or 'Finding'}: {problem['msg']}"
             for problem in error.errors()
         )
         raise InvestigationStoppedError(
-            f"the model's answer is not a Finding: {problems}"
+            f"the model ended without a valid Finding: {problems}"
         ) from error

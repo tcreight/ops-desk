@@ -48,13 +48,15 @@ class ScriptedModel:
     name: str = "claude-sonnet-5-5"
     system: str = ""
     tools: tuple[ToolSpec, ...] = ()
+    output_schema: dict[str, Any] = field(default_factory=dict[str, Any])
     sent: list[Sent] = field(default_factory=list[Sent])
 
     def start(
-        self, *, system: str, tools: Sequence[ToolSpec], answer_schema: dict[str, Any]
+        self, *, system: str, tools: Sequence[ToolSpec], output_schema: dict[str, Any]
     ) -> ScriptedModel:
         self.system = system
         self.tools = tuple(tools)
+        self.output_schema = output_schema
         return self
 
     async def send(
