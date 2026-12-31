@@ -1,0 +1,114 @@
+{% extends "layout.html" %}
+{% from "time.html" import outcome, time_to_diagnose %}
+{% block title %}{{ stored.incident_summary|shortened(120) }}{% endblock %}
+{% block description %}{{ (stored.diagnosis if stored.failure is none else "The On-call agent ended this Investigation without a Finding.")|shortened(200) }}{% endblock %}
+{% macro tool_call(call) %}
+<li class="call{% if call.is_error %} failed{% endif %}">
+<span class="number" aria-hidden="true">{{ call.position }}</span>
+<h3>{{ call.sentence }} <span class="took">{{ call.seconds|duration }}</span></h3>
+<p class="code"><code>{{ call.code }}</code></p>
+{% if call.is_error %}
+<p class="saw"><strong>It failed.</strong> {% if call.result is not none %}{{ call.result|shortened(300) }}{% endif %}</p>
+{% elif call.summary is not none %}
+<p class="saw">{{ call.summary }}</p>
+{% endif %}
+{% if call.chart is not none %}
+<figure>
+<div class="plot">
+<div class="scale" aria-hidden="true"><span>{{ call.chart.top }}</span><span>{{ call.chart.bottom }}</span></div>
+<svg viewBox="0 0 {{ chart_width }} {{ chart_height }}" preserveAspectRatio="none" role="img" aria-label="{{ call.chart.label }}">
+{% if call.chart.fired_x is not none %}
+<line class="fired" x1="{{ call.chart.fired_x }}" x2="{{ call.chart.fired_x }}" y1="0" y2="{{ chart_height }}"/>
+{% endif %}
+<polyline points="{{ call.chart.points }}"/>
+</svg>
+</div>
+<figcaption><span>{{ call.chart.start }}</span>{% if call.chart.fired_x is not none %}<span class="key">Incident fired</span>{% endif %}<span>{{ call.chart.end }}</span></figcaption>
+</figure>
+{% endif %}
+{% set exact = list_path ~ "/" ~ stored.id ~ "/tool-calls/" ~ call.position %}
+{% if call.result is not none %}
+<details>
+<summary>Full result <span class="size">{{ call.result_size }}</span></summary>
+<pre tabindex="0" role="region" aria-label="Result of tool call {{ call.position }}">{{ "\n" ~ call.result }}</pre>
+<p class="exact"><a href="{{ exact }}">Exactly what the agent was given</a>, as plain text</p>
+</details>
+{% else %}
+<p class="exact"><a href="{{ exact }}">Full result, {{ call.result_size }}</a>, as plain text. It is too long for this page.</p>
+{% endif %}
+</li>
+{% endmacro %}
+{% block main %}
+<p class="back"><a href="{{ list_path }}">← All Investigations</a></p>
+<p class="eyebrow">{{ stored.scenario_label }} · Incident {{ stored.incident_id }}</p>
+<h1>{{ view.incident_summary }}</h1>
+<p class="lead">This Incident{% if stored.subject %}, about <strong>{{ stored.subject|shortened(100) }}</strong>,{% endif %} fired at {{ stored.fired_at|moment }} in a Simulated lab. The On-call agent, an AI model with read-only tools, investigated it.</p>
+
+<section aria-labelledby="time">
+<h2 id="time" class="label">Time to diagnose</h2>
+{{ time_to_diagnose(stored) }}
+<p class="by">Model: {{ stored.model }}. {{ "{:,}".format(stored.input_tokens) }} input tokens, {{ "{:,}".format(stored.output_tokens) }} output. Stored <time datetime="{{ stored.stored_at.isoformat() }}">{{ stored.stored_at|day }}</time>.</p>
+</section>
+
+<section class="finding{% if view.failure is not none %} missing{% endif %}" aria-labelledby="finding">
+{% if view.failure is none %}
+<h2 id="finding" class="label">Finding</h2>
+<p class="diagnosis">{{ view.diagnosis }}</p>
+<h3>Evidence</h3>
+{% if view.evidence %}
+<ul>
+{% for item in view.evidence %}
+<li>{{ item }}</li>
+{% endfor %}
+</ul>
+{% else %}
+<p>None given.</p>
+{% endif %}
+<h3>Recommended actions</h3>
+{% if view.recommended_actions %}
+<ol>
+{% for item in view.recommended_actions %}
+<li>{{ item }}</li>
+{% endfor %}
+</ol>
+{% else %}
+<p>None: the agent recommends no action.</p>
+{% endif %}
+{% if view.used_every_tool_call %}
+<p class="aside">The agent used all {{ stored.max_tool_calls }} tool calls it was allowed, so it may have stopped before it was finished.</p>
+{% endif %}
+<p class="aside"><strong>Is it right?</strong> This page doesn’t say. A Scenario may hide a Fault or be a false alarm, and the agent isn’t told which. Grading Findings against the answer is a later phase of the project.</p>
+{% else %}
+<h2 id="finding" class="label">No Finding</h2>
+<p class="diagnosis">The Investigation ended before the agent could write a Finding.</p>
+<p><strong>Why:</strong> {{ view.failure }}</p>
+<p class="aside">Failed Investigations are kept too: what they did and what they cost still counts.</p>
+{% endif %}
+</section>
+
+<section aria-labelledby="steps">
+<h2 id="steps">How the agent investigated</h2>
+{% if view.turns %}
+<p class="hint">Every tool call, in order. Open one to see all of what the agent saw.{% if stored.remarks %} Quotes are the agent’s Remarks: what it wrote along the way.{% endif %}</p>
+<ol class="turns">
+{% for turn in view.turns %}
+<li>
+{% if turn.remark is not none %}
+<blockquote><p>{{ turn.remark }}</p></blockquote>
+{% endif %}
+{% if turn.calls %}
+<ol class="calls">
+{% for call in turn.calls %}
+{{ tool_call(call) }}
+{% endfor %}
+</ol>
+{% endif %}
+</li>
+{% endfor %}
+</ol>
+<p class="end">{% if view.failure is none %}Then the agent wrote <a href="#finding">the Finding</a>.{% else %}The Investigation ended here, <a href="#finding">without a Finding</a>.{% endif %}</p>
+{% else %}
+<p>It ended before the first tool call.</p>
+{% endif %}
+</section>
+{% endblock %}

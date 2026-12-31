@@ -1,0 +1,31 @@
+{% extends "layout.html" %}
+{% from "time.html" import outcome, time_to_diagnose %}
+{% block title %}Investigations{% endblock %}
+{% block main %}
+<h1>Investigations</h1>
+<p class="lead">An alert fires in a Simulated lab: a fictional rack of machines. The On-call agent, an AI model with read-only tools, works out what is going on and writes a Finding. Open an Investigation to replay every step it took.</p>
+{% if investigations %}
+<ul class="cards">
+{% for i in investigations %}
+<li class="card">
+<p class="eyebrow">{{ i.scenario_label }} · Incident {{ i.incident_id }}</p>
+<h2><a href="{{ list_path }}/{{ i.id }}">{{ i.incident_summary|shortened(160) }}</a></h2>
+{{ outcome(i) }}
+<p class="gist">{% if i.failure is none %}{{ i.diagnosis|shortened(240) }}{% else %}It ended early: {{ i.failure|shortened(240) }}{% endif %}</p>
+<p class="label">Time to diagnose</p>
+{{ time_to_diagnose(i) }}
+<p class="by">{{ i.model }} · <time datetime="{{ i.stored_at.isoformat() }}">{{ i.stored_at|day }}</time></p>
+</li>
+{% endfor %}
+</ul>
+{% else %}
+<p class="empty">No Investigations are stored yet.</p>
+{% endif %}
+{% if number > 1 or has_older %}
+<nav class="pages" aria-label="Pages">
+{% if number > 1 %}<a rel="prev" href="{{ list_path }}{% if number > 2 %}?page={{ number - 1 }}{% endif %}">← Newer</a>{% endif %}
+<span>Page {{ number }}</span>
+{% if has_older %}<a rel="next" href="{{ list_path }}?page={{ number + 1 }}">Older →</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

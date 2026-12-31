@@ -1,0 +1,17 @@
+{# Time to diagnose, for one Investigation. #}
+{% macro time_to_diagnose(i) %}
+<dl class="spent">
+<div><dt>Tool calls</dt><dd>{{ "{:,}".format(i.tool_calls) }}</dd></div>
+<div><dt>Wall time</dt><dd>{{ i.wall_seconds|duration }}</dd></div>
+<div><dt>Tokens</dt><dd>{{ "{:,}".format(i.input_tokens + i.output_tokens) }}</dd></div>
+<div><dt>Cost</dt><dd>{{ i.cost_usd|cost }}</dd></div>
+</dl>
+{% endmacro %}
+
+{% macro outcome(i) %}
+{% if i.failure is none %}
+<span class="outcome found">Finding written</span>
+{% else %}
+<span class="outcome none">No Finding</span>
+{% endif %}
+{% endmacro %}

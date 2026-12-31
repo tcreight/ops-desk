@@ -1,0 +1,11 @@
+{% extends "layout.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block main %}
+<h1>{{ title }}</h1>
+<p class="lead">{{ text }}</p>
+{% if try_again %}
+<p><a href="">Try again</a></p>
+{% else %}
+<p><a href="{{ list_path }}">All Investigations</a></p>
+{% endif %}
+{% endblock %}

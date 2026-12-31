@@ -7,6 +7,8 @@ from collections.abc import AsyncIterator
 import anyio
 import pytest
 
+from ops_desk.desk.database import Database
+from ops_desk.desk.investigation_store import InvestigationStore
 from ops_desk.lab.scenario import BASE_SCENARIO, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 from tests.fake_issuer import FakeIssuer
@@ -75,3 +77,19 @@ async def test_an_issuer_without_client_registration_fails(
     issuer.registration_open = False
     with pytest.raises(SystemExit, match="Dynamic Client Registration turned off"):
         await smoke(monkeypatch, url, "--auth", "required")
+
+
+async def test_it_opens_the_replay_pages(
+    database: Database, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = SimulatedLab(load_scenario(BASE_SCENARIO))
+    async with running_desk(lab) as url:
+        await smoke(monkeypatch, url, "--auth", "off")
+    assert "open to everyone, and has no database" in capsys.readouterr().out
+    async with running_desk(lab, store=InvestigationStore(database, "base")) as url:
+        await smoke(monkeypatch, url, "--auth", "off")
+    assert "open to everyone, and shows Investigations" in capsys.readouterr().out
+    down = InvestigationStore(Database("postgresql://127.0.0.1:1/desk"), "base")
+    async with running_desk(lab, store=down) as url:
+        with pytest.raises(SystemExit, match="/replay answered 503"):
+            await smoke(monkeypatch, url, "--auth", "off")
