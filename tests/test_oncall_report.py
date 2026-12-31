@@ -11,6 +11,7 @@ from typing import Any
 import anyio
 import httpx2
 import pytest
+from mcp.client.oauth import OAuthError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -263,6 +264,32 @@ async def test_a_refusal_is_tried_again_only_if_that_can_help(status: int, attem
     assert outcome.message.startswith("THE INVESTIGATION WAS NOT STORED: ")
     assert f"the Desk answered {status}" in outcome.message
     assert len(desk.bodies) == attempts
+
+
+@pytest.mark.parametrize("first", ["no answer", 502, 504])
+@pytest.mark.parametrize("then", [503, 500, 403, "login"])
+async def test_once_an_answer_was_lost_nobody_knows_whether_it_was_stored(
+    first: int | str, then: int | str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first attempt may have been stored. A proxy's 502 or 504 says as little.
+    post = httpx2.AsyncClient.post
+    attempts: list[int] = []
+
+    async def lossy(self: httpx2.AsyncClient, *args: Any, **kwargs: Any) -> httpx2.Response:
+        attempts.append(1)
+        if len(attempts) == 1 and first == "no answer":
+            raise httpx2.ReadError("connection reset")
+        if len(attempts) > 1 and then == "login":
+            raise OAuthError("the token ran out")
+        return await post(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx2.AsyncClient, "post", lossy)
+    statuses = [first] if isinstance(first, int) else []
+    statuses += [then] * 2 if isinstance(then, int) else []
+    async with Answers(*statuses).serve() as url:
+        outcome = await report(url)
+    assert outcome.status == "failed"
+    assert outcome.message.startswith(MAYBE_STORED)
 
 
 @pytest.mark.parametrize("status", [404, 405])

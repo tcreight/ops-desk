@@ -35,6 +35,8 @@ SAY_SO_AFTER_SECONDS = 3
 RETRY_AFTER_SECONDS = (1.0, 4.0)
 # An answer to these may be different next time. 500 is not one: it is a bug.
 _WORTH_RETRYING = (408, 429, 502, 503, 504)
+# These come from something in front of the Desk, which may have passed the report on.
+_ANSWER_LOST = (502, 504)
 
 
 @dataclass(frozen=True)
@@ -79,11 +81,13 @@ def report_to_desk(
 def _try_to_report(
     investigation: Investigation, desk_url: str, login: DeskLogin, on_wait: Callable[[], None]
 ) -> ReportOutcome:
+    attempts = _Attempts()
+
     async def within_the_limit() -> ReportOutcome:
         # Dropped with the event loop if the answer comes sooner.
         asyncio.get_running_loop().call_later(SAY_SO_AFTER_SECONDS, on_wait)
         async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
-            return await _report(investigation, desk_url, login)
+            return await _report(investigation, desk_url, login, attempts)
 
     try:
         return asyncio.run(within_the_limit())
@@ -92,15 +96,29 @@ def _try_to_report(
     except KeyboardInterrupt:
         return _maybe_stored("interrupted before the Desk confirmed it")
     except OAuthError as error:
-        return _not_stored(_about_the_login(error, login))
+        return attempts.refused(_about_the_login(error, login))
     except httpx2.TransportError as error:
         return _maybe_stored(f"can't reach the Desk at {desk_url}: {str(error) or 'no answer'}")
     except Exception as error:
         # The type only. There's no telling what an unexpected error quotes.
-        return _not_stored(f"unexpected {type(error).__name__}")
+        return attempts.refused(f"unexpected {type(error).__name__}")
 
 
-async def _report(investigation: Investigation, desk_url: str, login: DeskLogin) -> ReportOutcome:
+@dataclass
+class _Attempts:
+    """What the attempts so far say about whether the Desk has the report."""
+
+    # At least one may have reached it, and its answer didn't come back.
+    answer_lost: bool = False
+
+    def refused(self, reason: str) -> ReportOutcome:
+        """The last attempt was refused, which says nothing about an earlier one."""
+        return _maybe_stored(reason) if self.answer_lost else _not_stored(reason)
+
+
+async def _report(
+    investigation: Investigation, desk_url: str, login: DeskLogin, attempts: _Attempts
+) -> ReportOutcome:
     # Made once, before the first attempt. The Desk stores one report per id, so
     # an attempt whose answer was lost isn't stored twice.
     body = report_body(investigation, uuid4())
@@ -116,16 +134,19 @@ async def _report(investigation: Investigation, desk_url: str, login: DeskLogin)
                     headers={"Content-Type": "application/json"},
                 )
             except httpx2.TransportError:
+                attempts.answer_lost = True
                 if wait is None:
                     raise
             else:
+                if response.status_code in _ANSWER_LOST:
+                    attempts.answer_lost = True
                 if wait is None or response.status_code not in _WORTH_RETRYING:
-                    return _outcome(response)
+                    return _outcome(response, attempts)
             await asyncio.sleep(wait)
     raise AssertionError("the last attempt returns or raises")
 
 
-def _outcome(response: httpx2.Response) -> ReportOutcome:
+def _outcome(response: httpx2.Response, attempts: _Attempts) -> ReportOutcome:
     said = _message_in(response)
     match response.status_code:
         case 200 | 201:
@@ -138,7 +159,7 @@ def _outcome(response: httpx2.Response) -> ReportOutcome:
                 "no_storage", "not stored. This Desk doesn't store Investigations."
             )
         case status:
-            return _not_stored(f"the Desk answered {status}: {said}")
+            return attempts.refused(f"the Desk answered {status}: {said}")
 
 
 def _message_in(response: httpx2.Response) -> str:
@@ -169,7 +190,7 @@ def _about_the_login(error: OAuthError, login: DeskLogin) -> str:
 
 
 def _maybe_stored(reason: str) -> ReportOutcome:
-    """For when no answer came. The report may have arrived all the same."""
+    """For when an answer was lost. The report may have arrived all the same."""
     return ReportOutcome("failed", f"THE INVESTIGATION MAY NOT HAVE BEEN STORED: {reason}")
 
 

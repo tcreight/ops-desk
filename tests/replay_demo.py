@@ -7,8 +7,9 @@ agent does (over `POST /investigations`, from a real Desk for each Scenario), an
 the pages. Ctrl-C stops it and deletes the database.
 
 **These are scripted, not live runs.** The tools' answers are real. The model's side, its
-tool calls, Remarks, Findings and token counts, is written by hand below. So where the
-pages name the model, they say so.
+tool calls, Remarks, Findings and token counts, is written by hand below. The name given to
+the model says so, and the pages put a label on every Investigation whose model has such a
+name.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from ops_desk.desk.auth import INVESTIGATIONS_WRITE, LAB_READ
 from ops_desk.desk.database import Database
 from ops_desk.desk.investigation_store import InvestigationStore
 from ops_desk.desk.migrate import migrate
+from ops_desk.desk.slow_readers import DropsSlowReaders
 from ops_desk.lab.scenario import BASE_SCENARIO, load_scenario, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
 from ops_desk.oncall.cli import investigate_on_desk, parse_args
@@ -222,7 +224,7 @@ def main() -> None:
         )
         sys.stdout.write(f"\nScripted Investigations, at http://127.0.0.1:{port}/replay\n\n")
         sys.stdout.flush()
-        uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+        uvicorn.run(app, host="127.0.0.1", port=port, http=DropsSlowReaders, log_level="warning")
 
 
 if __name__ == "__main__":

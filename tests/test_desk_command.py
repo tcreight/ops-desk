@@ -12,6 +12,7 @@ import pytest
 from ops_desk.desk import __main__ as desk_main
 from ops_desk.desk.__main__ import main, parse_args
 from ops_desk.desk.auth import AuthSettings
+from ops_desk.desk.slow_readers import DropsSlowReaders
 from ops_desk.lab.scenario import SCENARIOS, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
 
@@ -131,7 +132,8 @@ def test_the_desk_serves_the_scenario_it_was_started_with(
     # Stand in for the web app and the server: this test is about which lab
     # main() hands to the Desk, not about serving it.
     def fake_run(app: object, **options: object) -> None:
-        pass
+        # Without this one, slow readers could fill the machine's memory.
+        assert options["http"] is DropsSlowReaders
 
     monkeypatch.setattr(desk_main, "create_app", fake_create_app)
     monkeypatch.setattr(desk_main.uvicorn, "run", fake_run)

@@ -7,37 +7,48 @@ import base64
 import hashlib
 import json
 import logging
+import random
 import re
-import threading
+import socket
 import time
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from html.parser import HTMLParser
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import UUID, uuid4
 
+import anthropic
 import anyio
 import httpx2
 import psycopg
 import pytest
 from mcp import Client
-from mcp.client.oauth import BearerAuth
+from mcp.client.oauth import BearerAuth, OAuthError
+from mcp.shared.exceptions import ConnectionClosedError, MCPError
 
 from ops_desk import logs
-from ops_desk.desk import investigation_reader, replay_pages, replay_view
+from ops_desk.desk import investigation_reader, replay_pages, replay_view, slow_readers
 from ops_desk.desk.app import create_app
 from ops_desk.desk.database import Database
-from ops_desk.desk.investigation_reader import InvestigationReader, without_the_person
+from ops_desk.desk.investigation_reader import InvestigationReader
 from ops_desk.desk.investigation_report import InvestigationReport
 from ops_desk.desk.investigation_store import InvestigationStore
 from ops_desk.desk.migrate import migrate
 from ops_desk.desk.replay_view import SENTENCES, cost, duration
 from ops_desk.desk.scenario_labels import SCENARIO_NUMBERS, UNLISTED, public_label
+from ops_desk.desk.slow_readers import DropsSlowReaders
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES
 from ops_desk.lab.scenario import packaged_scenarios
+from ops_desk.oncall.claude import ClaudeModel
+from ops_desk.oncall.desk_client import DeskConnection
+from ops_desk.oncall.desk_login import DeskLogin
+from ops_desk.oncall.errors import InvestigationStoppedError
+from ops_desk.oncall.model import ToolSpec
 from tests.helpers import log_lines, running_desk_with_auth
 from tests.replay_demo import EXAMPLES, SCRIPTED, store_all
+from tests.serving import free_port, serving
 from tests.test_desk_auth import CALLS
 from tests.test_investigations import SCENARIO, a_report, failing_disk, rows
 from tests.throwaway_postgres import new_database
@@ -156,10 +167,13 @@ async def test_the_list_shows_each_investigation(examples: Database) -> None:
     assert details == [f"/replay/{stored_id}" for stored_id in newest_first]
     # The first in the list: Scenario, Incident, outcome and Time to diagnose.
     assert "Scenario 5 · Incident INC-1 pve-3 disk I/O latency above 200 ms" in page.text
-    assert "Finding written The disk sda in pve-3 is failing." in page.text
+    assert "Finding written Scripted, not a live run The disk sda in pve-3 is failing." in page.text
     assert "Time to diagnose Tool calls 6 Wall time" in page.text
     assert "Tokens 26,479 Cost $0.043" in page.text
-    assert "No Finding It ended early: couldn't reach the model API" in page.text
+    assert (
+        "No Finding Scripted, not a live run It ended early. The agent couldn't reach the model API."
+        in page.text
+    )
     assert "Tokens 4,363 Cost unknown" in page.text
 
 
@@ -242,7 +256,7 @@ async def test_a_page_reads_well_without_remarks_and_without_a_finding(examples:
     assert "blockquote" not in no_remarks.tags
     assert "None: the agent recommends no action." in no_remarks.text
     assert "No Finding The Investigation ended before the agent could" in failed.text
-    assert "Why: couldn't reach the model API" in failed.text
+    assert "Why: The agent couldn't reach the model API." in failed.text
     assert "The Investigation ended here, without a Finding" in failed.text
 
 
@@ -271,7 +285,8 @@ async def test_there_may_be_nothing_to_show_yet(database: Database) -> None:
 
 
 async def test_the_list_comes_in_pages(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(investigation_reader, "PAGE_SIZE", 2)
+    for module in (investigation_reader, replay_pages):
+        monkeypatch.setattr(module, "PAGE_SIZE", 2)
     addresses = [await stored(database) for _ in range(5)]
     seen: list[str] = []
     path: str | None = "/replay"
@@ -319,84 +334,132 @@ async def test_no_answer_names_the_scenario(examples: Database, database: Databa
     assert UNLISTED in answers[-3].text
 
 
-async def test_no_answer_says_who_reported_it(database: Database) -> None:
+PERSONAL = (
+    "(org: 6f1c9a52-0000-4000-8000-000000000000, model: x)",
+    "/mnt/data/jane/key",
+    r"\\srv\jane",
+    "user_01JABCDEFGHJKMNPQRSTVWXYZ0",
+    "https://their-desk.example/mcp",
+    "/home/jane/.local/state/ops-desk",
+)
+
+
+async def test_no_answer_quotes_an_error_that_could_name_a_person(database: Database) -> None:
     who = "user_01JABCDEFGHJKMNPQRSTVWXYZ0"
-    refused = (
-        f"the Desk at https://their-desk.example/mcp refused this login: {who} is not on this"
-        " Desk's allowlist. Ask for that id to be added. This login is kept in"
-        " /home/somebody/.local/state/ops-desk."
-    )
-    crashed = f"the Desk at https://their-desk.example/mcp stopped working: {who} in /home/somebody"
-    odd = "short"
-    addresses = [
-        await stored(
-            database,
-            by=by,
-            finding=None,
-            failure=f"{text} {by}",
-            tool_calls=[a_call(result=f"{text} {by}", is_error=True)],
-        )
-        for by, text in ((who, refused), (who, crashed), (odd, "refused by"))
-    ]
+    for start in (
+        "",
+        "the model API answered 429: ",
+        "the Desk at https://their-desk.example/mcp ",
+    ):
+        text = f"{start}{' '.join(PERSONAL)}"
+        # A tool call that ended the Investigation has the same text.
+        call = a_call(result=text, is_error=True)
+        await stored(database, by=who, finding=None, failure=text, tool_calls=[call])
     async with visiting(database) as client:
         texts = [(await client.get(address)).text for address in await every_address(client)]
-        assert len(texts) == 1 + 2 * len(addresses)
-        for text in texts:
-            for secret in (who, who[:12], odd, "somebody", "their-desk.example"):
-                assert secret not in text
+        for row in rows(database, "investigations"):
+            texts.append((await client.get(f"/replay/{row['id']}/tool-calls/1")).text)
+    assert len(texts) == 7
+    for text in texts:
+        for part in (*PERSONAL, "jane", "6f1c9a52", "their-desk", who[:12]):
+            assert part not in text
     report_ids = [str(row["report_id"]) for row in rows(database, "investigations")]
     assert not any(report_id in text for report_id in report_ids for text in texts)
 
 
-@pytest.mark.parametrize(
-    ("error", "shown"),
-    [
-        ("couldn't reach the model API", "couldn't reach the model API"),
-        ("host 'login-1' is not modeled", "host 'login-1' is not modeled"),
-        ("write to someone@example.com", "write to (email address)"),
-        (r"C:\Users\somebody\x and /Users/somebody/y", r"(home)\x and (home)/y"),
+async def real_failures() -> dict[str, str]:
+    """Failures as the agent itself writes them, by what the page says instead.
+
+    From its code, not copied: this fails if the agent's wording changes and the pages
+    no longer recognise it.
+    """
+    found: dict[str, str] = {}
+
+    async def stopped(expected: str, run: Callable[[], Awaitable[object]]) -> None:
+        with pytest.raises(InvestigationStoppedError) as error:
+            await run()
+        found[str(error.value)] = expected
+
+    class Refusing:
+        """An MCP client whose every call fails like this."""
+
+        def __init__(self, error: Exception) -> None:
+            self._error = error
+
+        async def call_tool(self, *_: object) -> None:
+            raise self._error
+
+    login = DeskLogin(auth=BearerAuth("a-token"))
+    url = "https://their-desk.example/mcp"
+    spec = (ToolSpec("list_hosts", "", {}),)
+    for expected, error in (
+        ("The Desk stopped answering.", ConnectionClosedError(-32000, "gone")),
+        ("The agent's login to the Desk stopped working.", OAuthError("user_01 in /home/jane")),
+        ("The Desk refused the agent's login.", MCPError(-32001, "user_01", {"status": 403})),
+        ("The Desk stopped answering.", MCPError(-32603, "crashed")),
+    ):
+        desk = DeskConnection(cast(Client, Refusing(error)), url, spec, login)
+        await stopped(expected, lambda desk=desk: desk.call("list_hosts", {}))
+
+    request = httpx2.Request("POST", "https://api.example")
+
+    def answered(status: int) -> httpx2.Response:
+        return httpx2.Response(status, request=request)
+
+    settings = "The model API didn't accept the agent's settings."
+    for expected, error in (
+        ("The agent couldn't reach the model API.", anthropic.APIConnectionError(request=request)),
         (
-            "the logins kept in /srv/somebody can't be used",
-            "The Desk stopped accepting the On-call agent's login.",
+            "The model API's rate limit stopped the agent.",
+            anthropic.RateLimitError("org 6f1c", response=answered(429), body=None),
         ),
-    ],
-)
-def test_an_error_is_shown_without_the_person(error: str, shown: str) -> None:
-    assert without_the_person(error) == shown
+        (
+            "The model API failed or refused the agent's request.",
+            anthropic.InternalServerError("org 6f1c", response=answered(500), body=None),
+        ),
+        (settings, anthropic.AuthenticationError("no", response=answered(401), body=None)),
+        (settings, anthropic.NotFoundError("no", response=answered(404), body=None)),
+        ("The model API sent an answer that the agent couldn't read.", ValueError("not JSON")),
+    ):
+        async with ClaudeModel("a-model", "a-key") as model:
+            conversation: Any = model.start(system="", tools=(), output_schema={})
+
+            async def failing(error: Exception = error, **_: object) -> None:
+                raise error
+
+            conversation._client = SimpleNamespace(messages=SimpleNamespace(create=failing))
+            await stopped(expected, lambda talk=conversation: talk.send(text="hello"))
+    return found
 
 
-def test_a_long_error_does_not_take_long_to_clean() -> None:
-    # A search that starts again at each character of a long word is slow. This compares
-    # with a text that has no words, so the speed of the machine doesn't matter.
-    def fastest(error: str) -> float:
-        times: list[float] = []
-        for _ in range(3):
-            started = time.perf_counter()
-            without_the_person(error)
-            times.append(time.perf_counter() - started)
-        return min(times)
-
-    assert fastest("a" * 1_000_000) < 2.5 * fastest("," * 1_000_000)
+async def test_the_pages_know_the_errors_the_agent_really_writes() -> None:
+    failures = await real_failures()
+    assert len(failures) == 10
+    for failure, shown in failures.items():
+        assert investigation_reader.public_failure(failure) == shown, failure
+    assert (
+        investigation_reader.public_failure("anything else") == investigation_reader.OTHER_FAILURE
+    )
 
 
-async def test_errors_are_cleaned_off_the_event_loop(
-    database: Database, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    threads: list[threading.Thread] = []
-
-    def noting(error: str) -> str:
-        threads.append(threading.current_thread())
-        return without_the_person(error)
-
-    monkeypatch.setattr(investigation_reader, "without_the_person", noting)
-    calls = [a_call(result="no such host", is_error=True)]
-    address = await stored(database, tool_calls=calls, finding=None, failure="it broke")
+async def test_the_desks_own_error_is_shown_as_the_agent_saw_it(database: Database) -> None:
+    ours = "Error executing tool get_host: host 'auth' is not modeled in this Scenario"
+    calls = [
+        a_call(name="get_host", result=ours, is_error=True),
+        a_call(
+            name="make_coffee", result="There is no tool 'make_coffee'. Tools: a", is_error=True
+        ),
+        a_call(name="get_host", result="something else", is_error=True),
+    ]
+    address = await stored(database, tool_calls=calls)
     async with visiting(database) as client:
-        for path, cleaned in (("/replay", 1), (address, 2), (f"{address}/tool-calls/1", 1)):
-            threads.clear()
-            assert (await client.get(path)).status_code == 200
-            assert len(threads) == cleaned
-            assert threading.current_thread() not in threads
+        page = Html((await client.get(address)).text)
+        assert page.results == [ours, "There is no tool 'make_coffee'. Tools: a"]
+        # Nothing claims to be exact for the third, which isn't shown.
+        assert page.text.count("Exactly what the agent was given") == 2
+        assert f"It failed. {investigation_reader.OTHER_ERROR}" in page.text
+        hidden = (await client.get(f"{address}/tool-calls/3")).text
+    assert hidden == f"get_host {{}}\n\n{investigation_reader.OTHER_ERROR}"
 
 
 # --- Nothing stored is trusted --------------------------------------------------------------
@@ -426,7 +489,7 @@ async def test_stored_text_stays_text_wherever_it_is(database: Database) -> None
         a_call(name="search_logs", arguments={"text": HOSTILE}, result=json.dumps(found)),
         a_call(name=name, arguments={HOSTILE: [HOSTILE]}, result=HOSTILE),
         a_call(name="list_hosts", result=json.dumps({"result": [HOSTILE]})),
-        a_call(name="get_host", arguments={"name": {"a": HOSTILE}}, result=HOSTILE, is_error=True),
+        a_call(name="no_such_tool", result=f"There is no tool '{HOSTILE}'", is_error=True),
     ]
     incident = {"id": name, "summary": HOSTILE, "fired_at": series["start"], "subject": HOSTILE}
     common: dict[str, Any] = {"incident": incident, "model": name, "tool_calls": calls}
@@ -443,7 +506,8 @@ async def test_stored_text_stays_text_wherever_it_is(database: Database) -> None
             assert "src" not in dict(page.attributes)
             for link in page.links:
                 assert re.fullmatch(
-                    r"/replay(/[0-9a-f-]{36}(/tool-calls/\d)?)?|#finding|data:image/svg\+xml,.*",
+                    r"/replay(/[0-9a-f-]{36}(/tool-calls/\d)?)?|#finding|data:image/svg\+xml,.*"
+                    r"|https://github\.com/tcreight/ops-desk",
                     link,
                 ), link
         # Not HTML, whatever is in it.
@@ -503,6 +567,78 @@ async def test_a_result_of_any_shape_has_a_page(result: str, database: Database)
     page = Html(response.text)
     assert len(page.results) == len(names)
     assert "nan" not in " ".join(value for name, value in page.attributes if name == "points")
+
+
+@pytest.mark.parametrize("at", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"])
+async def test_a_result_that_cannot_be_laid_out_is_shown_as_it_is(
+    at: str, database: Database
+) -> None:
+    # A time that has no equivalent in UTC, and half of a character.
+    line = {"at": at, "subject": "a", "source": "b", "level": "error", "message": "c"}
+    series = {"subject": "a", "metric": "b", "unit": "c", "start": at, "end": at}
+    series |= {"points": [{"at": at, "value": 1}]}
+    results = [
+        ("search_logs", json.dumps({"start": at, "end": at, "lines": [line]})),
+        ("get_metric_series", json.dumps(series)),
+        ("list_hosts", r'{"a":"\ud800"}'),
+        ("list_hosts", r'{"result":["\ud800"]}'),
+    ]
+    address = await stored(database, tool_calls=[a_call(name=n, result=t) for n, t in results])
+    async with visiting(database) as client:
+        response = await client.get(address)
+    assert response.status_code == 200
+    assert Html(response.text).results == [text for _, text in results]
+
+
+@pytest.mark.parametrize("at", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"])
+def test_an_incident_time_that_postgres_could_not_give_back_is_refused(at: str) -> None:
+    # Python can't read it from Postgres again, so its page could never be shown.
+    report = a_report()
+    report["incident"]["fired_at"] = at
+    with pytest.raises(ValueError, match="fired_at"):
+        InvestigationReport.model_validate_json(json.dumps(report))
+
+
+async def test_an_unexpected_error_is_still_a_page_and_is_logged_without_its_text(
+    database: Database, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    logs.configure("desk", logging.INFO, scenario=SCENARIO)
+    address = await stored(database)
+
+    def broken(_: object) -> None:
+        raise RuntimeError("hidden-word")
+
+    monkeypatch.setattr(replay_view, "replay_view", broken)
+    async with visiting(database) as client:
+        response = await client.get(address)
+        assert (await client.get("/replay")).status_code == 200
+    assert response.status_code == 500
+    assert "This page can’t be shown" in response.text
+    for name, value in replay_pages.SECURITY_HEADERS.items():
+        assert response.headers[name] == value
+    assert response.headers["Cache-Control"] == "no-store"
+    error = capfd.readouterr().err
+    assert "hidden-word" not in error + response.text
+    assert address.rpartition("/")[2] not in error
+    (line,) = [line for line in log_lines(error) if line["event"] == "replay page failed"]
+    assert line["exception"][0]["type"] == "builtins.RuntimeError"
+
+
+async def test_a_scripted_investigation_says_so_at_the_top(
+    examples: Database, database: Database
+) -> None:
+    await stored(database)
+    async with visiting(examples) as client:
+        scripted_list = Html((await client.get("/replay")).text).text
+        address = f"/replay/{rows(examples, 'investigations')[-1]['id']}"
+        page = Html((await client.get(address)).text).text
+    assert scripted_list.count("Scripted, not a live run") == len(EXAMPLES)
+    assert page.index("This is a scripted example, not a live run.") < page.index(
+        "Time to diagnose"
+    )
+    async with visiting(database) as client:
+        for address in await every_address(client):
+            assert "cripted" not in Html((await client.get(address)).text).text
 
 
 def test_every_tool_of_the_desk_has_a_sentence() -> None:
@@ -595,7 +731,8 @@ async def test_postgres_itself_refuses_a_write_from_the_pages(
     monkeypatch.setattr(Database, "connect_async", watched)
     async with visiting(examples) as client:
         addresses = await every_address(client)
-    assert len(connections) == len(addresses)
+    # One for each, and one to learn which there are.
+    assert len(connections) == len(addresses) + 1
     assert all(connection.read_only for connection in connections)
 
 
@@ -729,34 +866,147 @@ async def test_a_page_is_read_from_postgres_once_for_many_visitors(
         await client.get(address)
         response = await client.get(address, params={"utm_source": "anything"})
         assert response.headers["Cache-Control"] == "public, max-age=600"
-        assert len(reads) == 1
+        # Whether there is such an Investigation, and then the page.
+        assert len(reads) == 2
 
         monkeypatch.setattr(replay_pages, "LIST_LASTS_SECONDS", 1)
         assert (await client.get("/replay")).headers["Cache-Control"] == "public, max-age=1"
         await stored(database)
         reads.clear()
-        assert len(Html((await client.get("/replay")).text).links) == 3
+        assert len(Html((await client.get("/replay")).text).links) == 4
         assert reads == []
         await anyio.sleep(1.05)
-        assert len(Html((await client.get("/replay")).text).links) == 4
+        assert len(Html((await client.get("/replay")).text).links) == 5
         assert len(reads) == 1
 
 
 async def test_only_so_much_is_kept(
     database: Database, reads: list[float], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(replay_pages, "MOST_PAGES_KEPT", 2)
     one, two, three = [await stored(database) for _ in range(3)]
-    reads.clear()
     async with visiting(database) as client:
-        for address in (one, two, one, three, one, two):
-            await client.get(address)
-        # `two` made way for `three`, because `one` was used after it.
-        assert len(reads) == 4
-        monkeypatch.setattr(replay_pages, "LARGEST_PAGE_KEPT", 10)
+        size = len((await client.get(one, headers={"Accept-Encoding": "gzip"})).content)
+        assert size > 1000
+        async with visiting(database) as other:
+            kept = int((await client.head(one)).headers["Content-Length"])
+            monkeypatch.setattr(replay_pages, "MOST_BYTES_KEPT", int(kept * 2.5))
+            await other.get(one)
+            reads.clear()
+            for address in (one, two, one, three, one, two):
+                await other.get(address)
+    # `two` made way for `three`, because `one` was used after it.
+    assert len(reads) == 3
+
+
+async def test_an_old_page_is_shown_while_a_new_one_is_made(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_pages, "LIST_LASTS_SECONDS", 0.2)
+    monkeypatch.setattr(replay_pages, "REFRESH_TIMEOUT_SECONDS", 0.5)
+    await stored(database)
+    async with visiting(database) as client:
+        assert (await client.get("/replay")).status_code == 200
+        await anyio.sleep(0.25)
+        with database.connect() as blocker:
+            blocker.execute("LOCK TABLE investigations")
+            seconds: list[float] = []
+
+            async def visit() -> None:
+                started = time.monotonic()
+                response = await client.get("/replay")
+                assert response.status_code == 200
+                assert "Scenario 5" in response.text
+                seconds.append(time.monotonic() - started)
+
+            async with anyio.create_task_group() as tasks:
+                for _ in range(5):
+                    tasks.start_soon(visit)
+            blocker.rollback()
+        # Only the first waits, and not for long.
+        assert sorted(seconds)[3] < 0.3
+        assert max(seconds) < 1.5
+        # An old one isn't shown for ever.
+        monkeypatch.setattr(replay_pages, "STALE_SECONDS", 0)
+        assert (await client.get("/replay")).status_code == 200
+        await anyio.sleep(0.25)
+        monkeypatch.setattr(Database, "connect_async", NO_DATABASE_HERE.connect_async)
+        assert (await client.get("/replay")).status_code == 503
+
+
+async def test_made_up_addresses_do_not_keep_others_from_a_page(
+    database: Database, reads: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_pages, "PAGE_TIMEOUT_SECONDS", 3)
+    connect = Database.connect_async
+
+    async def slowly(self: Database) -> psycopg.AsyncConnection:
+        await anyio.sleep(0.1)
+        return await connect(self)
+
+    monkeypatch.setattr(Database, "connect_async", slowly)
+    address = await stored(database)
+    async with visiting(database) as client:
+        assert (await client.get(address)).status_code == 200
+        reads.clear()
+        statuses: list[int] = []
+
+        async def guess(path: str) -> None:
+            statuses.append((await client.get(path)).status_code)
+
+        started = time.monotonic()
+        async with anyio.create_task_group() as tasks:
+            for n in range(60):
+                tasks.start_soon(guess, f"/replay/{uuid4()}")
+                tasks.start_soon(guess, f"{address}/tool-calls/{n + 100}")
+                tasks.start_soon(guess, f"/replay?page={n + 2}")
+            await anyio.sleep(0.05)
+            real = await client.get(f"{address}/tool-calls/1")
+            assert real.status_code == 200
+            assert time.monotonic() - started < 1
+    assert statuses == [404] * 180
+    # The one page, and at most one look a second at which there are.
+    assert len(reads) <= 4
+
+
+async def test_a_new_investigation_has_its_page_at_once(database: Database) -> None:
+    async with visiting(database) as client:
+        assert (await client.get(UNKNOWN)).status_code == 404
         for _ in range(2):
-            await client.get(three)
-        assert len(reads) == 6
+            assert (await client.get(await stored(database))).status_code == 200
+
+
+async def test_too_many_different_pages_at_once_are_refused_and_the_list_is_not(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_pages, "MOST_WAITING", 2)
+    addresses = [await stored(database) for _ in range(6)]
+    async with visiting(database) as client:
+        assert (await client.get(addresses[0])).status_code == 200
+        answers: list[httpx2.Response] = []
+        lists: list[int] = []
+
+        async def visit(address: str) -> None:
+            answers.append(await client.get(address))
+
+        with database.connect() as blocker:
+            blocker.execute("LOCK TABLE investigations")
+            async with anyio.create_task_group() as tasks:
+                for address in addresses[1:]:
+                    tasks.start_soon(visit, address)
+                await anyio.sleep(0.3)
+
+                async def visit_the_list() -> None:
+                    lists.append((await client.get("/replay")).status_code)
+
+                tasks.start_soon(visit_the_list)
+                await anyio.sleep(0.2)
+                # They didn't wait to be refused.
+                assert [answer.status_code for answer in answers] == [503] * 3
+                assert "Too many visitors" in answers[0].text
+                assert answers[0].headers["Retry-After"] == "5"
+                blocker.rollback()
+    assert sorted(answer.status_code for answer in answers) == [200, 200, 503, 503, 503]
+    assert lists == [200]
 
 
 async def test_pages_are_sent_compressed_to_whoever_takes_that(examples: Database) -> None:
@@ -771,34 +1021,137 @@ async def test_pages_are_sent_compressed_to_whoever_takes_that(examples: Databas
     assert int(small.headers["Content-Length"]) * 2 < int(large.headers["Content-Length"])
 
 
-async def test_a_visitor_who_takes_nothing_compressed_gets_a_page_in_pieces(
+@pytest.mark.parametrize(
+    ("accepts", "compressed"),
+    [
+        ("gzip", True),
+        ("br, GZIP ; q=0.5", True),
+        ("gzip;q=0", False),
+        ("gzip; q=0.000, identity", False),
+        ("*", True),
+        ("*;q=0", False),
+        ("gzip;q=nonsense", False),
+        ("not-gzip", False),
+        ("", False),
+    ],
+)
+async def test_a_page_is_compressed_only_if_the_visitor_says_so(
+    accepts: str, compressed: bool
+) -> None:
+    async with visiting(None, {"Accept-Encoding": accepts}) as client:
+        response = await client.get("/replay")
+    assert (response.headers.get("Content-Encoding") == "gzip") is compressed
+    assert "This Desk runs without a database" in response.text
+
+
+def random_text(length: int) -> str:
+    """Text that hardly gets smaller when compressed."""
+    return base64.b85encode(random.Random(1).randbytes(length))[:length].decode()
+
+
+@asynccontextmanager
+async def desk_for_slow_readers(
+    database: Database, http: type[DropsSlowReaders] = DropsSlowReaders
+) -> AsyncGenerator[int]:
+    """A Desk on a real port, served the way `desk` does it."""
+    port = free_port()
+    app = create_app(failing_disk(), store=InvestigationStore(database, SCENARIO))
+    async with serving(app, port, http=http):
+        yield port
+
+
+async def start_reading(port: int, path: str) -> socket.socket:
+    """Ask for a page and take only its first bytes."""
+    loop = asyncio.get_running_loop()
+    reader = socket.socket()
+    reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    reader.setblocking(False)
+    await loop.sock_connect(reader, ("127.0.0.1", port))
+    await loop.sock_sendall(reader, f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+    return reader
+
+
+async def test_only_so_many_large_pages_are_sent_at_once(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_pages, "MOST_LARGE_AT_ONCE", 2)
+    address = await stored(database, tool_calls=[a_call(result=random_text(90_000))])
+    small = await stored(database)
+    loop = asyncio.get_running_loop()
+    async with (
+        desk_for_slow_readers(database) as port,
+        httpx2.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client,
+    ):
+        exact = f"{address}/tool-calls/1"
+        readers = [await start_reading(port, exact) for _ in range(2)]
+        for reader in readers:
+            assert (await loop.sock_recv(reader, 15)).startswith(b"HTTP/1.1 200")
+        refused = await client.get(exact)
+        assert refused.status_code == 503
+        assert "Too many visitors" in refused.text
+        # A page of the usual size isn't affected.
+        assert (await client.get(small)).status_code == 200
+        for reader in readers:
+            reader.close()
+        with anyio.fail_after(5):
+            while (await client.get(exact)).status_code != 200:
+                await anyio.sleep(0.05)
+
+
+async def test_a_reader_who_stops_is_dropped_with_what_was_waiting_for_them(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(slow_readers, "STUCK_SECONDS", 0.5)
+    lost = anyio.Event()
+
+    class Watched(DropsSlowReaders):
+        def connection_lost(self, exc: Exception | None) -> None:
+            super().connection_lost(exc)
+            lost.set()
+
+    address = await stored(database, tool_calls=[a_call(result=random_text(90_000))])
+    async with desk_for_slow_readers(database, Watched) as port:
+        reader = await start_reading(port, f"{address}/tool-calls/1")
+        # It never takes anything. Closing politely would wait for it for ever.
+        with anyio.fail_after(5):
+            await lost.wait()
+        reader.close()
+
+
+async def test_a_page_that_takes_too_long_in_all_is_cut_off(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_pages, "SEND_TIMEOUT_SECONDS", 0.5)
+    address = await stored(database, tool_calls=[a_call(result=random_text(90_000))])
+    loop = asyncio.get_running_loop()
+    got = 0
+    async with desk_for_slow_readers(database) as port:
+        reader = await start_reading(port, f"{address}/tool-calls/1")
+        # It never stops for long, so only the limit for the whole page applies.
+        with anyio.fail_after(15):
+            while piece := await loop.sock_recv(reader, 1000):
+                got += len(piece)
+                await anyio.sleep(0.03)
+        reader.close()
+    assert 0 < got < 90_000
+
+
+async def test_a_result_far_longer_than_any_tool_gives_is_shortened_and_says_so(
     database: Database,
 ) -> None:
-    # A report this uniform is tiny compressed, so asking for it costs a visitor nothing.
-    # Whole copies for a few slow visitors would fill the machine's memory.
-    result = "x" * 3_000_000
-    address = await stored(database, tool_calls=[a_call(result=result)])
-    app = create_app(failing_disk(), store=InvestigationStore(database, SCENARIO))
-    for method, expected in (("GET", f"list_hosts {{}}\n\n{result}".encode()), ("HEAD", b"")):
-        sent: list[Any] = []
-
-        async def receive() -> dict[str, Any]:
-            await anyio.sleep_forever()
-            raise AssertionError
-
-        async def send(message: Any, sent: list[Any] = sent) -> None:
-            sent.append(message)
-
-        path = f"{address}/tool-calls/1"
-        scope: dict[str, Any] = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}
-        scope |= {"http_version": "1.1", "method": method, "scheme": "http", "path": path}
-        scope |= {"raw_path": path.encode(), "query_string": b"", "root_path": ""}
-        scope |= {"headers": [(b"host", b"desk.example")], "client": None, "server": None}
-        await app(scope, receive, send)
-        assert dict(sent[0]["headers"])[b"content-length"] == str(len(result) + 15).encode()
-        pieces = [message.get("body", b"") for message in sent[1:]]
-        assert b"".join(pieces) == expected
-        assert max(map(len, pieces)) <= replay_pages.PIECE_BYTES
+    longest_real = "x" * 80_000
+    calls = [a_call(result=text) for text in (longest_real, "y" * 3_000_000)]
+    calls.append(a_call(arguments={"text": "z" * 500_000}))
+    address = await stored(database, tool_calls=calls)
+    async with visiting(database) as client:
+        real, long, asked = [
+            (await client.get(f"{address}/tool-calls/{n}")).text for n in (1, 2, 3)
+        ]
+    assert real == f"list_hosts {{}}\n\n{longest_real}"
+    assert long.count("y") == investigation_reader.MOST_SHOWN_CHARACTERS
+    assert long.endswith("(Shortened. The whole result is 3,000.0 kB.)")
+    assert len(asked) < 20_000
+    assert "(shortened)" in asked
 
 
 async def test_the_largest_investigation_there_can_be_has_a_page_of_limited_size(
@@ -813,11 +1166,11 @@ async def test_the_largest_investigation_there_can_be_has_a_page_of_limited_size
         started = time.monotonic()
         page = await client.get(address)
         assert time.monotonic() - started < 5
-        assert len(page.content) < 5_000_000
+        assert len(page.content) < 2_500_000
         shown = Html(page.text)
         # As many as fit, and a link to each of the others.
-        assert len(shown.results) == investigation_reader.MOST_RESULT_BYTES // 60_000
-        assert shown.text.count("It is too long for this page.") == 60 - len(shown.results)
+        assert len(shown.results) == investigation_reader.MOST_BYTES_IN_A_PAGE // 60_000
+        assert shown.text.count("It didn’t fit on this page.") == 60 - len(shown.results)
         assert replay_view.CUT.strip() in shown.text
         assert "list_hosts(…)" in shown.text
         assert f"{address}/tool-calls/60" in shown.links

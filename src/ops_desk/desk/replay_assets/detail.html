@@ -8,7 +8,7 @@
 <h3>{{ call.sentence }} <span class="took">{{ call.seconds|duration }}</span></h3>
 <p class="code"><code>{{ call.code }}</code></p>
 {% if call.is_error %}
-<p class="saw"><strong>It failed.</strong> {% if call.result is not none %}{{ call.result|shortened(300) }}{% endif %}</p>
+<p class="saw"><strong>It failed.</strong> {{ call.result|shortened(300) }}</p>
 {% elif call.summary is not none %}
 <p class="saw">{{ call.summary }}</p>
 {% endif %}
@@ -27,14 +27,15 @@
 </figure>
 {% endif %}
 {% set exact = list_path ~ "/" ~ stored.id ~ "/tool-calls/" ~ call.position %}
-{% if call.result is not none %}
+{% if call.is_reworded %}
+{% elif call.result is not none %}
 <details>
 <summary>Full result <span class="size">{{ call.result_size }}</span></summary>
 <pre tabindex="0" role="region" aria-label="Result of tool call {{ call.position }}">{{ "\n" ~ call.result }}</pre>
 <p class="exact"><a href="{{ exact }}">Exactly what the agent was given</a>, as plain text</p>
 </details>
 {% else %}
-<p class="exact"><a href="{{ exact }}">Full result, {{ call.result_size }}</a>, as plain text. It is too long for this page.</p>
+<p class="exact"><a href="{{ exact }}">The result, {{ call.result_size }}</a>, as plain text. It didn’t fit on this page.</p>
 {% endif %}
 </li>
 {% endmacro %}
@@ -42,6 +43,9 @@
 <p class="back"><a href="{{ list_path }}">← All Investigations</a></p>
 <p class="eyebrow">{{ stored.scenario_label }} · Incident {{ stored.incident_id }}</p>
 <h1>{{ view.incident_summary }}</h1>
+{% if stored.model is scripted %}
+<p class="notice"><strong>This is a scripted example, not a live run.</strong> The tools’ answers are real. The model’s side was written by hand.</p>
+{% endif %}
 <p class="lead">This Incident{% if stored.subject %}, about <strong>{{ stored.subject|shortened(100) }}</strong>,{% endif %} fired at {{ stored.fired_at|moment }} in a Simulated lab. The On-call agent, an AI model with read-only tools, investigated it.</p>
 
 <section aria-labelledby="time">

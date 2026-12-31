@@ -26,7 +26,7 @@ from ops_desk.lab.telemetry import LogSearchResult, MetricSeries
 
 # For everything the model wrote in one Investigation. The agent allows a turn 16,000
 # tokens, and real ones use a small part of that.
-MOST_PROSE_CHARACTERS = 200_000
+MOST_PROSE_CHARACTERS = 100_000
 CUT = " … (cut here, because it is too long for this page)"
 _LONGEST_IN_A_SENTENCE = 80
 
@@ -75,6 +75,11 @@ def day(at: datetime) -> str:
 
 def size(count: int) -> str:
     return f"{count} bytes" if count < 1000 else f"{count / 1000:,.1f} kB"
+
+
+def is_scripted(model: str) -> bool:
+    """Whether the model's side was written by hand, as in `tests/replay_demo.py`."""
+    return model.lower().startswith("scripted")
 
 
 def shortened(text: str, longest: int) -> str:
@@ -156,6 +161,7 @@ class CallView:
     chart: Chart | None
     # Laid out for reading, and all of it. None if it has only a page of its own.
     result: str | None
+    is_reworded: bool
     result_size: str
 
 
@@ -172,12 +178,13 @@ def _call_view(call: StoredToolCall, fired_at: datetime) -> CallView:
         code = f"{call.name}({given})"
     summary, chart, result = None, None, call.result
     if result is not None and not call.is_error:
-        if (series := _read(MetricSeries, call.name == "get_metric_series", result)) is not None:
-            summary, chart, result = _about_a_series(series, fired_at)
-        elif (found := _read(LogSearchResult, call.name == "search_logs", result)) is not None:
-            summary, result = _about_logs(found)
-        else:
-            summary, result = _about_json(call.name, result)
+        try:
+            summary, chart, result = _laid_out(call.name, result, fired_at)
+            # Half of a character, which JSON can hold and a page can't.
+            f"{summary}{chart}{result}".encode()
+        except ValueError, OverflowError, RecursionError:
+            # Such as a time with no equivalent in UTC. The text itself can always be shown.
+            summary, chart, result = None, None, call.result
     return CallView(
         position=call.position,
         sentence=sentence,
@@ -187,8 +194,19 @@ def _call_view(call: StoredToolCall, fired_at: datetime) -> CallView:
         summary=summary,
         chart=chart,
         result=result,
+        is_reworded=call.is_reworded,
         result_size=size(call.result_bytes),
     )
+
+
+def _laid_out(tool: str, text: str, fired_at: datetime) -> tuple[str | None, Chart | None, str]:
+    if (series := _read(MetricSeries, tool == "get_metric_series", text)) is not None:
+        return _about_a_series(series, fired_at)
+    if (found := _read(LogSearchResult, tool == "search_logs", text)) is not None:
+        summary, lines = _about_logs(found)
+    else:
+        summary, lines = _about_json(tool, text)
+    return summary, None, lines
 
 
 def _read[Result: (MetricSeries, LogSearchResult)](
@@ -270,20 +288,16 @@ def _about_logs(found: LogSearchResult) -> tuple[str, str]:
 
 def _about_json(tool: str, text: str) -> tuple[str | None, str]:
     """One line for each item. Not `indent`, which could make deep nesting enormous."""
-    try:
-        parsed: object = json.loads(text)
-        items = cast(dict[str, object], parsed).get("result") if isinstance(parsed, dict) else None
-        if isinstance(items, list):
-            rows = cast(list[object], items)
-            summary = _count(len(rows), *_COUNTED[tool]) if tool in _COUNTED else None
-            return summary, "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) or "[]"
-        if isinstance(parsed, dict):
-            fields = cast(dict[str, object], parsed).items()
-            lines = [f"{name}: {json.dumps(value, ensure_ascii=False)}" for name, value in fields]
-            return None, "\n".join(lines) or "{}"
-    except ValueError, RecursionError:
-        pass
-    return None, text
+    parsed: object = json.loads(text)
+    if not isinstance(parsed, dict):
+        return None, text
+    fields = cast(dict[str, object], parsed)
+    if isinstance(items := fields.get("result"), list):
+        rows = cast(list[object], items)
+        summary = _count(len(rows), *_COUNTED[tool]) if tool in _COUNTED else None
+        return summary, "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) or "[]"
+    lines = [f"{name}: {json.dumps(value, ensure_ascii=False)}" for name, value in fields.items()]
+    return None, "\n".join(lines) or "{}"
 
 
 def _stamp(at: datetime) -> str:
@@ -305,7 +319,6 @@ class TurnView:
 
 @dataclass(frozen=True)
 class ReplayView:
-    stored: StoredInvestigation
     incident_summary: str
     diagnosis: str | None
     failure: str | None
@@ -333,7 +346,6 @@ def replay_view(stored: StoredInvestigation) -> ReplayView:
     for call in stored.calls:
         calls.setdefault(call.turn, []).append(_call_view(call, stored.fired_at))
     return ReplayView(
-        stored=stored,
         incident_summary=take(stored.incident_summary),
         diagnosis=None if stored.diagnosis is None else take(stored.diagnosis),
         failure=None if stored.failure is None else take(stored.failure),

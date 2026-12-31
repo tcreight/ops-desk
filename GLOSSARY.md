@@ -55,7 +55,7 @@ One run of the On-call agent on one Incident: every tool call it made, its Remar
 _Avoid_: run, session, trace, conversation
 
 **Remark**:
-What the On-call agent wrote beside its tool calls or before its Finding. Many turns have none, and it is never the model's hidden thinking.
+What the On-call agent wrote beside its tool calls, before its Finding, or as its last words where a Finding should have been. Many turns have none, and it is never the model's hidden thinking.
 _Avoid_: thought, reasoning, comment, note
 
 **Time to diagnose**:

@@ -11,7 +11,7 @@
 <p class="eyebrow">{{ i.scenario_label }} · Incident {{ i.incident_id }}</p>
 <h2><a href="{{ list_path }}/{{ i.id }}">{{ i.incident_summary|shortened(160) }}</a></h2>
 {{ outcome(i) }}
-<p class="gist">{% if i.failure is none %}{{ i.diagnosis|shortened(240) }}{% else %}It ended early: {{ i.failure|shortened(240) }}{% endif %}</p>
+<p class="gist">{% if i.failure is none %}{{ i.diagnosis|shortened(240) }}{% else %}It ended early. {{ i.failure }}{% endif %}</p>
 <p class="label">Time to diagnose</p>
 {{ time_to_diagnose(i) }}
 <p class="by">{{ i.model }} · <time datetime="{{ i.stored_at.isoformat() }}">{{ i.stored_at|day }}</time></p>

@@ -110,6 +110,9 @@ section { margin-top: 2.25rem; }
   font-weight: 650;
 }
 .outcome.none { background: var(--bad-wash); color: var(--bad); }
+.outcome.scripted, .notice { background: var(--bad-wash); color: var(--bad); }
+.outcome.scripted { border: 1px solid; }
+.notice { margin-top: 1rem; padding: 0.75rem 1rem; border: 1px solid; border-radius: 0.4rem; }
 .empty { margin-top: 2rem; padding: 2rem; border: 1px dashed var(--line); border-radius: 0.6rem; }
 .pages { display: flex; gap: 1.5rem; margin-top: 1.5rem; }
 

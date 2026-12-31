@@ -121,20 +121,20 @@ To see the pages with something in them, without any account:
 uv run python -m tests.replay_demo     # then open http://127.0.0.1:8000/replay; --port picks another port
 ```
 
-It stores a few Investigations in a throwaway Postgres, through a real Desk, and serves them until Ctrl-C. **They are scripted, not live runs**, and the pages say so where they name the model: the tools' answers are real, and the model's side is written by hand.
+It stores a few Investigations in a throwaway Postgres, through a real Desk, and serves them until Ctrl-C. **They are scripted, not live runs**, and the pages say so at the top: the tools' answers are real, and the model's side is written by hand.
 
 | Address | Shows |
 |---|---|
 | `/replay` | every Investigation, newest first, 20 to a page |
 | `/replay/<id>` | one Investigation; the agent prints the id when it is stored |
-| `/replay/<id>/tool-calls/<n>` | the exact arguments and result of one tool call, as plain text |
+| `/replay/<id>/tool-calls/<n>` | the arguments and result of one tool call, as plain text, up to 100,000 characters |
 
 - **The pages only read.** They answer GET and HEAD, and Postgres refuses any write from them.
-- **They don't name the Scenario or its Fault**, only a number such as "Scenario 5". A new packaged Scenario needs one, in `src/ops_desk/desk/scenario_labels.py`. They don't say who reported an Investigation either.
+- **They don't name the Scenario or its Fault**, only a number such as "Scenario 5". A new packaged Scenario needs one, in `src/ops_desk/desk/scenario_labels.py`. They don't say who reported an Investigation either, and show the agent's own errors only as fixed sentences.
 - **A new Investigation** is on its own page at once, and in the list within two minutes: the Desk and the browser each keep the list for one.
-- **Without a database** they answer 501, and 503 while it can't be reached. The tools work either way.
+- **Without a database** they answer 501, and 503 while it can't be reached or too many people read at once. ADR-0009 has the limits, and what a flood can still do. The tools work either way.
 
-To take an Investigation down, delete its row from `investigations` in Neon's SQL editor. It is gone from the pages within 20 minutes.
+To take an Investigation down, delete its row from `investigations` in Neon's SQL editor. It is gone from the pages within 30 minutes.
 
 ## Investigate an Incident
 

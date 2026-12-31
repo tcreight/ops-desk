@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Literal
 
 import anyio
 import uvicorn
@@ -20,8 +22,12 @@ def free_port() -> int:
 
 
 @asynccontextmanager
-async def serving(app: ASGIApp, port: int) -> AsyncGenerator[None]:
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None)
+async def serving(
+    app: ASGIApp, port: int, http: type[asyncio.Protocol] | Literal["auto"] = "auto"
+) -> AsyncGenerator[None]:
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, http=http, log_level="warning", log_config=None
+    )
     server = uvicorn.Server(config)
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(server.serve)

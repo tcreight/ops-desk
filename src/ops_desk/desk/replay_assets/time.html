@@ -14,4 +14,7 @@
 {% else %}
 <span class="outcome none">No Finding</span>
 {% endif %}
+{% if i.model is scripted %}
+<span class="outcome scripted">Scripted, not a live run</span>
+{% endif %}
 {% endmacro %}
