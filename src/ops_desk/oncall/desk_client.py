@@ -9,9 +9,11 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from mcp import Client
+from mcp.client.oauth import OAuthError
 from mcp.shared.exceptions import ConnectionClosedError, MCPError, RequestTimeoutError
 from mcp.types import CallToolResult, TextContent, Tool
 
+from ops_desk.oncall.desk_login import DeskLogin
 from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
 from ops_desk.oncall.model import ToolSpec
 
@@ -73,16 +75,25 @@ class DeskConnection:
             raise InvestigationStoppedError(
                 f"the Desk at {self._url} stopped answering during {name}: {error}"
             ) from error
+        except OAuthError as error:
+            # The token ran out and couldn't be renewed. Ends the Investigation
+            # but keeps its record.
+            raise InvestigationStoppedError(
+                f"the login to the Desk at {self._url} stopped working during {name}: {error}"
+            ) from error
         except MCPError as error:
             return ToolOutcome(str(error), True)
         return ToolOutcome(_text_of(result), bool(result.is_error))
 
 
 @asynccontextmanager
-async def connect_to_desk(url: str) -> AsyncGenerator[DeskConnection]:
-    """Connect to the Desk whose MCP endpoint is `url`."""
+async def connect_to_desk(
+    url: str, login: DeskLogin | None = None
+) -> AsyncGenerator[DeskConnection]:
+    """Connect to the Desk whose MCP endpoint is `url`, logging in if it asks for that."""
     client = Client(
         url,
+        auth=login.auth if login is not None else None,
         read_timeout_seconds=READ_TIMEOUT_SECONDS,
         # A dropped request raises where it happened, so the Investigation so
         # far can still be recorded.
@@ -100,8 +111,10 @@ async def connect_to_desk(url: str) -> AsyncGenerator[DeskConnection]:
     try:
         try:
             listed = await client.list_tools()
-        except MCPError as error:
+        except (MCPError, OAuthError) as error:
             raise _unreachable(url, error) from error
+        if login is not None:
+            login.stop_asking()
         yield DeskConnection(client, url, read_only_tools(listed.tools))
     finally:
         await client.__aexit__(None, None, None)
@@ -112,6 +125,8 @@ def _unreachable(url: str, error: Exception) -> CannotInvestigateError:
     while isinstance(cause, BaseExceptionGroup):
         # The SDK nests the one real cause inside its task groups' errors.
         cause = cause.exceptions[0]  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    if isinstance(cause, OAuthError):
+        return CannotInvestigateError(f"can't log in to the Desk at {url}: {cause}")
     return CannotInvestigateError(f"can't reach a Desk at {url}: {cause}")
 
 

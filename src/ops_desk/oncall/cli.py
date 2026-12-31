@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from ops_desk.oncall.claude import ClaudeModel, api_key_from
@@ -18,6 +18,7 @@ from ops_desk.oncall.config import (
     AgentConfig,
 )
 from ops_desk.oncall.desk_client import connect_to_desk
+from ops_desk.oncall.desk_login import TOKEN_VARIABLE, DeskLogin, desk_login
 from ops_desk.oncall.errors import CannotInvestigateError
 from ops_desk.oncall.investigate import investigate
 from ops_desk.oncall.model import Model
@@ -49,7 +50,8 @@ def parse_args(argv: Sequence[str] | None = None) -> OncallArgs:
     parser = argparse.ArgumentParser(
         prog="oncall",
         description="Investigate one Incident on a Desk and print a Finding. "
-        "The model's API key is read from ANTHROPIC_API_KEY.",
+        "The model's API key is read from ANTHROPIC_API_KEY. If the Desk asks for a login, "
+        f"the agent opens a browser, or uses the access token in {TOKEN_VARIABLE}.",
     )
     parser.add_argument(
         "--desk", default=DEFAULT_DESK_URL, help="the Desk's MCP endpoint (default: %(default)s)"
@@ -80,39 +82,75 @@ def parse_args(argv: Sequence[str] | None = None) -> OncallArgs:
     )
 
 
-async def investigate_on_desk(args: OncallArgs, model: Model) -> Investigation:
-    async with connect_to_desk(args.desk_url) as desk:
-        return await investigate(args.incident_id, desk, model, args.config)
+async def investigate_on_desk(
+    args: OncallArgs,
+    model: Model,
+    login: DeskLogin | None = None,
+    keep: Callable[[Investigation], None] = lambda _: None,
+) -> Investigation:
+    """Run one Investigation. `keep` gets the record before the connection closes."""
+    async with connect_to_desk(args.desk_url, login) as desk:
+        investigation = await investigate(args.incident_id, desk, model, args.config)
+        keep(investigation)
+        return investigation
 
 
-async def _investigate_with_claude(args: OncallArgs, api_key: str) -> Investigation:
+async def _investigate_with_claude(
+    args: OncallArgs, api_key: str, login: DeskLogin, keep: Callable[[Investigation], None]
+) -> None:
     async with ClaudeModel(args.config.model, api_key) as model:
-        return await investigate_on_desk(args, model)
+        await investigate_on_desk(args, model, login, keep)
+
+
+def _at_a_terminal() -> bool:
+    # Not stdout: a person may well pipe the Finding somewhere.
+    return sys.stderr.isatty()
+
+
+def _run(args: OncallArgs) -> Investigation:
+    """Run the Investigation. Once there is a record, nothing that goes wrong loses it."""
+    finished: list[Investigation] = []
+    try:
+        api_key = api_key_from(os.environ)
+        login = desk_login(os.environ, args.desk_url, may_ask=_at_a_terminal())
+        asyncio.run(_investigate_with_claude(args, api_key, login, finished.append))
+    except KeyboardInterrupt, Exception:
+        # With a record, only closing the connections was cut short or failed.
+        if not finished:
+            raise
+    return finished[0]
 
 
 def _print(investigation: Investigation) -> None:
     try:
-        sys.stdout.write(render(investigation))
-        sys.stdout.flush()
-    except KeyboardInterrupt:
-        # The record is finished and paid for. There's no telling how much of
-        # it got out, so print it again in full; a second Ctrl-C does stop it.
-        sys.stdout.write("\n" + render(investigation))
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(render(investigation))
+            sys.stdout.flush()
+        except KeyboardInterrupt:
+            # The record is finished and paid for. There's no telling how much
+            # of it got out, so print it again in full; a second Ctrl-C does
+            # stop it.
+            sys.stdout.write("\n" + render(investigation))
+            sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader has seen enough, as in `oncall | head -1`. Python flushes
+        # stdout again on exit, so give it somewhere to go.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     try:
-        api_key = api_key_from(os.environ)
-        investigation = asyncio.run(_investigate_with_claude(args, api_key))
+        investigation = _run(args)
         _print(investigation)
     except CannotInvestigateError as error:
         sys.stderr.write(f"oncall: {error}\n")
         raise SystemExit(EXIT_NOT_STARTED) from error
     except KeyboardInterrupt as error:
         # Ctrl-C before there was an Incident to record anything about, or a
-        # second one while the agent was closing its connections or printing.
+        # second one while printing.
         sys.stderr.write("oncall: interrupted\n")
         raise SystemExit(EXIT_INTERRUPTED) from error
     if investigation.finding is None:

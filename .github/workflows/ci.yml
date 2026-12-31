@@ -104,16 +104,42 @@ jobs:
           '
       - name: Serve the default Scenario locally
         run: |
-          docker run --detach --name default --publish 8000:8000 ops-desk
-          uv run python -m tools.desk_smoke http://localhost:8000 --scenario base
+          docker run --detach --name default --publish 127.0.0.1:8000:8000 \
+            --env DESK_AUTH=off ops-desk
+          uv run python -m tools.desk_smoke http://localhost:8000 --scenario base --auth off
+      # Exit code 2 is the Desk refusing its settings. timeout ends a Desk that
+      # serves after all, with 124.
+      - name: Refuses to serve without auth unless told to
+        run: |
+          code=0
+          timeout 30 docker run --rm ops-desk || code=$?
+          echo "exit code $code"
+          test "$code" = 2
+      # The issuer stands in for WorkOS AuthKit and makes its keys as it starts.
+      # The host's network, so that it and the container reach each other at the
+      # one address the token names.
+      - name: Serve with auth on
+        run: |
+          token="$RUNNER_TEMP/desk-token"
+          nohup uv run python -m tests.fake_issuer --port 9000 --user user_ci \
+            --resource http://127.0.0.1:8100/mcp --token-file "$token" &
+          docker run --detach --name authed --network host \
+            --env DESK_AUTH_ISSUER=http://127.0.0.1:9000 \
+            --env DESK_PUBLIC_URL=http://127.0.0.1:8100 \
+            --env DESK_ALLOWED_USERS=user_ci \
+            ops-desk --port 8100
+          timeout 30 sh -c 'until curl -sf -o /dev/null http://127.0.0.1:9000/oauth2/jwks; do sleep 0.5; done'
+          ONCALL_DESK_TOKEN="$(cat "$token")" uv run python -m tools.desk_smoke \
+            http://127.0.0.1:8100 --scenario base --auth required
       # reshaped-rack has different hosts from the default, so this fails if
       # DESK_SCENARIO is ignored.
       - name: Serve a chosen Scenario under a public hostname
         run: |
           echo "127.0.0.1 desk.example" | sudo tee -a /etc/hosts
           docker run --detach --name public --publish 80:8000 --memory 256m \
-            --env DESK_SCENARIO=reshaped-rack --env DESK_ALLOWED_HOSTS=desk.example ops-desk
-          uv run python -m tools.desk_smoke http://desk.example --scenario reshaped-rack
+            --env DESK_SCENARIO=reshaped-rack --env DESK_ALLOWED_HOSTS=desk.example \
+            --env DESK_AUTH=off ops-desk
+          uv run python -m tools.desk_smoke http://desk.example --scenario reshaped-rack --auth off
       # `docker stop` sends SIGTERM and kills after 10 s, which would exit 137.
       - name: Stops cleanly on SIGTERM
         run: |
@@ -127,6 +153,7 @@ jobs:
         run: |
           docker logs default || true
           docker logs public || true
+          docker logs authed || true
 
   # Every merge to main deploys, once every job above has passed. The FLY_APP
   # repository variable is the switch: until it is set (README, "Deploy to
@@ -143,10 +170,29 @@ jobs:
       cancel-in-progress: false
     env:
       FLY_APP: ${{ vars.FLY_APP }}
+      # Who may use the Desk (README, "Turn on auth"). None of it is secret. The
+      # user ids are kept as a secret only so that this public log hides them.
+      DESK_AUTH: ${{ vars.DESK_AUTH }}
+      DESK_AUTH_ISSUER: ${{ vars.DESK_AUTH_ISSUER }}
+      DESK_ALLOWED_USERS: ${{ secrets.DESK_ALLOWED_USERS }}
+      DESK_PUBLIC_URL: https://${{ vars.FLY_APP }}.fly.dev
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Install the Desk and the MCP client
+        run: uv sync --locked
+      # Before touching Fly: a Desk that refuses its settings would replace the
+      # one that is running. Only DESK_AUTH=off deploys an open Desk.
+      - name: Check the auth settings
+        run: |
+          uv run desk --host 0.0.0.0 --check
+          if [ "$DESK_AUTH" = off ]; then
+            echo "::warning::DESK_AUTH is off: this deploys a Desk that anyone can use."
+          fi
       - uses: ./.github/actions/install-flyctl
       # --ha=false: one machine. The Desk is stateless and scales to zero, so a
       # standby would add cost and nothing else.
@@ -155,14 +201,14 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           "$RUNNER_TEMP/flyctl" deploy --remote-only --ha=false --app "$FLY_APP" \
-            --env "DESK_ALLOWED_HOSTS=${FLY_APP}.fly.dev"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Install the MCP client
-        run: uv sync --locked
-      # Also wakes the machine if it was scaled to zero.
+            --env "DESK_ALLOWED_HOSTS=${FLY_APP}.fly.dev" \
+            --env "DESK_PUBLIC_URL=$DESK_PUBLIC_URL" \
+            --env "DESK_AUTH=$DESK_AUTH" \
+            --env "DESK_AUTH_ISSUER=$DESK_AUTH_ISSUER" \
+            --env "DESK_ALLOWED_USERS=$DESK_ALLOWED_USERS"
+      # Also wakes the machine if it was scaled to zero. With auth on it can't
+      # call a tool, because only a person can log in: see tools/desk_smoke.py.
       - name: Check the deployed Desk
         run: |
           scenario="$(python3 -c 'import tomllib; print(tomllib.load(open("fly.toml", "rb"))["env"]["DESK_SCENARIO"])')"
-          uv run python -m tools.desk_smoke "https://${FLY_APP}.fly.dev" --scenario "$scenario"
+          uv run python -m tools.desk_smoke "$DESK_PUBLIC_URL" --scenario "$scenario" --auth "${DESK_AUTH:-required}"

@@ -8,6 +8,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from mcp.server.transport_security import TransportSecuritySettings
 
+from ops_desk.desk.access_tokens import AnswerRefusals
+from ops_desk.desk.auth import AuthSettings
 from ops_desk.desk.mcp_server import build_mcp_server
 from ops_desk.lab.backend import LabBackend
 
@@ -36,12 +38,16 @@ def _transport_security(allowed_hosts: Sequence[str]) -> TransportSecuritySettin
     )
 
 
-def create_app(lab: LabBackend, *, allowed_hosts: Sequence[str] = ()) -> FastAPI:
+def create_app(
+    lab: LabBackend, *, allowed_hosts: Sequence[str] = (), auth: AuthSettings | None = None
+) -> FastAPI:
     """Build the Desk over `lab`. The Desk reaches the Lab only through it (ADR-0001).
 
     `allowed_hosts` are the public hostnames it is reached by, besides localhost.
+    Without `auth`, anyone who can reach the Desk can use its tools; whether
+    that is acceptable is decided in `auth.choose_auth`.
     """
-    mcp_server = build_mcp_server(lab)
+    mcp_server = build_mcp_server(lab, auth, MCP_PATH)
     # Stateless JSON: the Desk never pushes messages to a client, and every
     # call is a pure read of a frozen Lab (ADR-0003). With no session state,
     # any Desk instance can answer any request.
@@ -51,6 +57,8 @@ def create_app(lab: LabBackend, *, allowed_hosts: Sequence[str] = ()) -> FastAPI
         json_response=True,
         transport_security=_transport_security(allowed_hosts),
     )
+    # Goes outside the SDK's own middleware, which is where refusals come from.
+    mcp_app.add_middleware(AnswerRefusals)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
@@ -64,8 +72,8 @@ def create_app(lab: LabBackend, *, allowed_hosts: Sequence[str] = ()) -> FastAPI
     # Register the Desk's own HTTP routes here, ABOVE the mount: the mount
     # below catches every path no earlier route matched.
 
-    # Outside the SDK app on purpose: neither its Host check nor the auth it
-    # gains in #10 applies, so Fly can call this on the machine's private
+    # Outside the SDK app on purpose: neither its Host check nor its auth
+    # applies, so Fly can call this on the machine's private
     # address with no token. The Lab is loaded before the Desk starts serving,
     # so answering at all means it is ready.
     @app.get(HEALTH_PATH)
@@ -75,7 +83,7 @@ def create_app(lab: LabBackend, *, allowed_hosts: Sequence[str] = ()) -> FastAPI
     # The whole SDK app is mounted at the root, not at MCP_PATH. Mounting at
     # MCP_PATH makes `POST /mcp` answer 307 to `/mcp/`, which breaks clients
     # that don't follow a redirect on POST. Mounting the SDK app intact (rather
-    # than copying its routes) also keeps its middleware and the OAuth metadata
-    # routes it adds at the root once auth arrives (#10).
+    # than copying its routes) also keeps its auth middleware and the OAuth
+    # metadata route it adds under /.well-known.
     app.mount("/", mcp_app)
     return app

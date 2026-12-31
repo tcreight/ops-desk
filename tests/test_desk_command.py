@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from importlib.metadata import entry_points
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pytest
 
 from ops_desk.desk import __main__ as desk_main
 from ops_desk.desk.__main__ import main, parse_args
+from ops_desk.desk.auth import AuthSettings
 from ops_desk.lab.scenario import SCENARIOS, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
 
@@ -21,8 +23,8 @@ def test_desk_is_an_installed_command() -> None:
 @pytest.fixture(autouse=True)
 def no_desk_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the developer's own DESK_ settings out of these tests."""
-    monkeypatch.delenv("DESK_SCENARIO", raising=False)
-    monkeypatch.delenv("DESK_ALLOWED_HOSTS", raising=False)
+    for name in [name for name in os.environ if name.startswith("DESK_")]:
+        monkeypatch.delenv(name)
 
 
 def test_defaults_to_localhost_8000() -> None:
@@ -33,7 +35,7 @@ def test_defaults_to_localhost_8000() -> None:
 
 
 def test_host_and_port_can_be_chosen() -> None:
-    args = parse_args(["--host", "0.0.0.0", "--port", "9000"])
+    args = parse_args(["--host", "0.0.0.0", "--port", "9000", "--auth", "off"])
     assert (args.host, args.port) == ("0.0.0.0", 9000)
 
 
@@ -70,6 +72,7 @@ def test_an_unknown_scenario_name_lists_the_packaged_ones(
 def test_the_environment_configures_the_desk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DESK_SCENARIO", "failing-disk")
     monkeypatch.setenv("DESK_ALLOWED_HOSTS", "desk.example, rack.example:8000,")
+    monkeypatch.setenv("DESK_AUTH", "off")
     args = parse_args([])
     assert args.scenario == SCENARIOS / "failing-disk.yaml"
     assert args.allowed_hosts == ("desk.example", "rack.example:8000")
@@ -78,6 +81,7 @@ def test_the_environment_configures_the_desk(monkeypatch: pytest.MonkeyPatch) ->
 def test_a_flag_beats_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DESK_SCENARIO", "failing-disk")
     monkeypatch.setenv("DESK_ALLOWED_HOSTS", "desk.example")
+    monkeypatch.setenv("DESK_AUTH", "off")
     args = parse_args(["--scenario", "base", "--allowed-hosts", "other.example"])
     assert args.scenario == SCENARIOS / "base.yaml"
     assert args.allowed_hosts == ("other.example",)
@@ -133,3 +137,159 @@ def test_the_desk_serves_the_scenario_it_was_started_with(
     main(["--scenario", str(chosen)])
     (lab,) = served
     assert lab.scenario.name == "chosen"
+
+
+# --- Auth: on, off on purpose, or not started ------------------------------------------
+
+AUTHKIT = {
+    "DESK_AUTH_ISSUER": "https://auth.example",
+    "DESK_PUBLIC_URL": "https://desk.example",
+    "DESK_ALLOWED_USERS": "user_1, user_2",
+}
+IN_THE_CONTAINER = ["--host", "0.0.0.0"]
+
+
+def refusal(capsys: pytest.CaptureFixture[str], *argv: str) -> str:
+    with pytest.raises(SystemExit) as raised:
+        parse_args(argv)
+    assert raised.value.code == 2
+    return capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+def test_a_local_desk_needs_no_auth_settings(host: str) -> None:
+    assert parse_args(["--host", host]).auth is None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        IN_THE_CONTAINER,
+        ["--host", "::"],
+        ["--host", "198.51.100.11"],
+        ["--host", "desk.example"],
+        # Local, but reached by a public name: behind a tunnel or a proxy.
+        ["--allowed-hosts", "desk.example"],
+    ],
+)
+def test_a_desk_others_can_reach_does_not_start_without_auth(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert "refusing to serve other machines without auth" in refusal(capsys, *argv)
+    # Only saying so on purpose opens it.
+    assert parse_args([*argv, "--auth", "off"]).auth is None
+
+
+def test_the_environment_turns_auth_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in AUTHKIT.items():
+        monkeypatch.setenv(name, value)
+    args = parse_args(IN_THE_CONTAINER)
+    assert args.auth == AuthSettings(
+        issuer="https://auth.example",
+        public_url="https://desk.example",
+        allowed_users=frozenset({"user_1", "user_2"}),
+    )
+    # The public name is accepted without setting it a second time.
+    assert args.allowed_hosts == ("desk.example",)
+
+
+@pytest.mark.parametrize("missing", AUTHKIT)
+@pytest.mark.parametrize("argv", [IN_THE_CONTAINER, []])
+def test_partly_configured_auth_does_not_start(
+    missing: str,
+    argv: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for name, value in AUTHKIT.items():
+        monkeypatch.setenv(name, "" if name == missing else value)
+    # Not even on this machine alone, where auth is optional.
+    assert f"also set {missing}" in refusal(capsys, *argv)
+
+
+def test_required_without_settings_does_not_start(capsys: pytest.CaptureFixture[str]) -> None:
+    assert f"also set {', '.join(AUTHKIT)}" in refusal(capsys, "--auth", "required")
+
+
+@pytest.mark.parametrize("name", ["DESK_AUTH_ISSUER", "DESK_ALLOWED_USERS"])
+def test_off_together_with_auth_settings_is_a_contradiction(
+    name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(name, AUTHKIT[name])
+    assert "unset one or the other" in refusal(capsys, "--auth", "off")
+
+
+def test_a_misspelt_auth_mode_does_not_start(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("DESK_AUTH", "false")
+    refusal(capsys)
+
+
+@pytest.mark.parametrize("name", ["DESK_AUTH_ISSUER", "DESK_PUBLIC_URL"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://auth.example",
+        "auth.example",
+        "https://auth.example/mcp",
+        "https://auth.example?x=1",
+        "https://me@auth.example",
+        "https://auth.example:port",
+        "https://[auth.example",
+    ],
+)
+def test_a_url_tokens_could_not_safely_be_checked_against_is_refused(
+    name: str, url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for setting, value in (AUTHKIT | {name: url}).items():
+        monkeypatch.setenv(setting, value)
+    assert f"error: {name} must" in refusal(capsys)
+
+
+@pytest.mark.parametrize("url", ["https://Desk.example/", "https://desk.example:443"])
+def test_the_public_url_is_tidied_because_tokens_are_compared_with_it(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for setting, value in (AUTHKIT | {"DESK_PUBLIC_URL": url}).items():
+        monkeypatch.setenv(setting, value)
+    auth = parse_args([]).auth
+    assert auth is not None
+    assert auth.public_url == "https://desk.example"
+
+
+def test_an_email_address_on_the_allowlist_is_refused_and_not_repeated(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for setting, value in (AUTHKIT | {"DESK_ALLOWED_USERS": "someone@mail.example"}).items():
+        monkeypatch.setenv(setting, value)
+    error = refusal(capsys)
+    assert "not email addresses" in error
+    assert "someone" not in error
+
+
+@pytest.mark.parametrize(
+    ("argv", "said"),
+    [
+        ([*IN_THE_CONTAINER, "--auth", "off"], "auth: OFF."),
+        (
+            ["--auth-issuer", "https://auth.example", "--public-url", "https://desk.example"]
+            + ["--allowed-users", "user_1"],
+            "auth: required, from https://auth.example, for 1 allowed user(s)",
+        ),
+    ],
+)
+def test_check_says_what_auth_would_be_and_serves_nothing(
+    argv: list[str],
+    said: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fake_run(app: object, **options: object) -> None:
+        raise AssertionError("it served")
+
+    monkeypatch.setattr(desk_main.uvicorn, "run", fake_run)
+    main([*argv, "--check"])
+    error = capsys.readouterr().err
+    assert said in error
+    assert "user_1" not in error
