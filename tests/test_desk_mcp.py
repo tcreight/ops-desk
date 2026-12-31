@@ -238,10 +238,10 @@ async def test_get_gpu_status_returns_the_hosts_gpus(desk_url: str) -> None:
                 "memory_gib": 48,
                 "max_clock_mhz": 2600,
                 "throttle_temperature_c": 90,
-                "temperature_c": 64,
-                "clock_mhz": 2550,
-                "utilization_percent": 55,
-                "memory_used_gib": 21,
+                "temperature_c": 57,
+                "clock_mhz": 2514,
+                "utilization_percent": 59,
+                "memory_used_gib": 19,
             }
         ]
     }

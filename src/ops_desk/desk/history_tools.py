@@ -20,6 +20,7 @@ from ops_desk.lab.errors import InvalidWindowError, NotModeledError
 from ops_desk.lab.models import Incident
 from ops_desk.lab.telemetry import (
     CONTAINER_METRICS,
+    GPU_METRICS,
     HOST_METRICS,
     LogSearchResult,
     MetricSeries,
@@ -49,6 +50,7 @@ def _names(metrics: Iterable[str]) -> str:
 _METRIC_SERIES_DESCRIPTION = (
     "Read one metric of one host or container over a time window. "
     f"Host metrics: {_names(HOST_METRICS)}. "
+    f"Only on a host with a GPU: {_names(GPU_METRICS)}. "
     f"Container metrics: {_names(CONTAINER_METRICS)}."
 )
 

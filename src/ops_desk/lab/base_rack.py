@@ -4,8 +4,8 @@ This is the only place the Base rack is defined. Everything in it is fictional
 (ADR-0001). Hostnames use the reserved `.example` TLD (RFC 2606), and addresses
 come from TEST-NET-2, 198.51.100.0/24 (RFC 5737), which is never routed.
 
-The GPU's model name is made up too, and its readings are those of a healthy GPU
-under a moderate load.
+The GPU's model name is made up too. Its readings aren't here: they come from the
+generated history, like every other metric.
 """
 
 from __future__ import annotations
@@ -73,10 +73,6 @@ BASE_RACK = Rack(
             memory_gib=48,
             max_clock_mhz=2600,
             throttle_temperature_c=90,
-            temperature_c=64,
-            clock_mhz=2550,
-            utilization_percent=55,
-            memory_used_gib=21,
         ),
     ),
 )

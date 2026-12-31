@@ -1,0 +1,10 @@
+# A GPU on gpu-1 too hot to run at full speed. The Incident alerts on the low
+# clock alone: an idle GPU is slow too, so the temperature and utilization are
+# what explain it.
+name: throttled-gpu
+seed: 9
+lab_clock: 2026-12-01T03:00:00Z
+faults:
+  - {type: throttled-gpu, target: gpu-1}
+incidents:
+  - {id: INC-1, summary: gpu-1 GPU clock below 2000 MHz, fired_at: 2026-12-01T00:00:00Z, subject: gpu-1}

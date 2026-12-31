@@ -22,7 +22,7 @@ def render(lab: SimulatedLab) -> str:
         "scenario": scenario.model_dump(mode="json", include={"name", "seed", "lab_clock"}),
         "hosts": [host.model_dump(mode="json") for host in lab.rack.hosts],
         "containers": [container.model_dump(mode="json") for container in lab.rack.containers],
-        "gpus": [gpu.model_dump(mode="json") for gpu in lab.rack.gpus],
+        "gpus": [gpu.model_dump(mode="json") for gpu in lab.list_gpu_statuses()],
         "faults": [fault.model_dump(mode="json") for fault in scenario.faults],
         "incidents": [incident.model_dump(mode="json") for incident in scenario.incidents],
         "history": _render_history(lab.history),

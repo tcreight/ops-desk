@@ -114,6 +114,8 @@ class MetricSpec:
 
 # Every host has every host metric, and likewise for containers. If a metric
 # existed only where something is wrong, asking for it would give the answer away.
+# GPU metrics are extra ones for the hosts that have a GPU in the rack, whether
+# or not anything is wrong with it.
 HOST_METRICS: Mapping[str, MetricSpec] = {
     "cpu_usage_percent": MetricSpec("percent", low=15, high=45, jitter=6),
     "memory_usage_percent": MetricSpec("percent", low=40, high=65, jitter=3),
@@ -121,6 +123,14 @@ HOST_METRICS: Mapping[str, MetricSpec] = {
     # A few old, stable reallocations are normal on a healthy disk.
     "disk_reallocated_sectors": MetricSpec("sectors", low=0, high=3, jitter=0, decimals=0),
     "disk_pending_sectors": MetricSpec("sectors", low=0, high=0, jitter=0, decimals=0),
+}
+# Whole numbers, because get_gpu_status serves the last sample of each as its
+# readings. A healthy GPU stays well inside the limits in base_rack.py.
+GPU_METRICS: Mapping[str, MetricSpec] = {
+    "gpu_temperature_c": MetricSpec("celsius", low=58, high=70, jitter=3, decimals=0),
+    "gpu_clock_mhz": MetricSpec("megahertz", low=2480, high=2570, jitter=25, decimals=0),
+    "gpu_utilization_percent": MetricSpec("percent", low=45, high=65, jitter=8, decimals=0),
+    "gpu_memory_used_gib": MetricSpec("gibibytes", low=18, high=24, jitter=1, decimals=0),
 }
 CONTAINER_METRICS: Mapping[str, MetricSpec] = {
     "cpu_usage_percent": MetricSpec("percent", low=3, high=20, jitter=2),

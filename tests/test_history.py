@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from importlib.resources.abc import Traversable
 from pathlib import Path
 
 import pytest
@@ -13,13 +14,25 @@ from ops_desk.lab import history as history_module
 from ops_desk.lab.errors import InvalidWindowError, NotModeledError
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES, FaultSite, FaultType, Symptoms
 from ops_desk.lab.fault_types.failing_disk import FailingDisk
+from ops_desk.lab.fault_types.throttled_gpu import ThrottledGpu
 from ops_desk.lab.models import Rack
-from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, load_scenario
+from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, ScenarioError, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
-from ops_desk.lab.telemetry import SAMPLE_INTERVAL, LogLine, SeriesKey
+from ops_desk.lab.telemetry import (
+    CONTAINER_METRICS,
+    GPU_METRICS,
+    HOST_METRICS,
+    SAMPLE_INTERVAL,
+    LogLine,
+    SeriesKey,
+)
 
 LAB_CLOCK = datetime(2026, 12, 1, 3, tzinfo=UTC)
 HISTORY_START = LAB_CLOCK - timedelta(hours=24)
+SCENARIO_FILES = sorted(
+    (entry for entry in SCENARIOS.iterdir() if entry.name.endswith(".yaml")),
+    key=lambda entry: entry.name,
+)
 
 
 def lab_from(tmp_path: Path, body: str, *, seed: int = 5) -> SimulatedLab:
@@ -119,14 +132,198 @@ def test_one_containers_change_leaves_its_neighbours_symptoms_alone(tmp_path: Pa
     assert after.logs == tuple(line for line in before.logs if line.subject != "database")
 
 
+# --- The throttled-GPU Fault type -------------------------------------------
+
+THROTTLED = "faults: [{type: throttled-gpu, target: gpu-1}]\n"
+
+
+@pytest.fixture
+def hot() -> SimulatedLab:
+    return SimulatedLab(load_scenario(SCENARIOS / "throttled-gpu.yaml"))
+
+
+def test_throttled_gpu_is_a_registered_fault_type() -> None:
+    fault_type: FaultType = ThrottledGpu()
+    assert isinstance(KNOWN_FAULT_TYPES[fault_type.name], ThrottledGpu)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_hot_gpu_slows_down_only_once_it_reaches_its_limit(tmp_path: Path, seed: int) -> None:
+    lab = lab_from(tmp_path, THROTTLED, seed=seed)
+    (gpu,) = lab.rack.gpus
+    temperature = values(lab, "gpu-1", "gpu_temperature_c")
+    clock = values(lab, "gpu-1", "gpu_clock_mhz")
+    utilization = values(lab, "gpu-1", "gpu_utilization_percent")
+    # Healthy for the first 12 hours, whatever the seed.
+    assert max(temperature[:24]) < gpu.throttle_temperature_c - 10
+    assert min(clock[:24]) > gpu.max_clock_mhz * 0.9
+    # At the Lab clock: at its limit, slow and busy. An idle GPU is slow too,
+    # so the utilization is what tells the two apart.
+    assert abs(temperature[-1] - gpu.throttle_temperature_c) <= 2
+    assert clock[-1] < gpu.max_clock_mhz * 0.7
+    assert utilization[-1] > 90
+    # Heat is the cause, so every slow sample is a hot one.
+    slow = [t for t, c in zip(temperature, clock, strict=True) if c < gpu.max_clock_mhz * 0.9]
+    assert min(slow) >= gpu.throttle_temperature_c - 2
+    assert all(0 <= value <= 100 for value in utilization)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_driver_log_reports_what_the_metrics_show(tmp_path: Path, seed: int) -> None:
+    lab = lab_from(tmp_path, THROTTLED, seed=seed)
+    lines = lab.search_logs("gpu-1", "clock held at").lines
+    assert lines
+    for line in lines:
+        match = re.search(r"temperature (\d+) C .* clock held at (\d+) MHz", line.message)
+        assert match is not None
+        for metric, reported in zip(
+            ("gpu_temperature_c", "gpu_clock_mhz"), match.groups(), strict=True
+        ):
+            (point,) = lab.get_metric_series("gpu-1", metric, line.at, line.at).points
+            assert point.value == float(reported)
+
+
+def test_a_throttled_gpu_changes_only_its_own_symptoms(tmp_path: Path) -> None:
+    sick, well = lab_from(tmp_path, THROTTLED), lab_from(tmp_path, "")
+    before, after = well.history.metrics, sick.history.metrics
+    assert {key for key in after if after[key] != before[key]} == {
+        ("gpu-1", "gpu_temperature_c"),
+        ("gpu-1", "gpu_clock_mhz"),
+        ("gpu-1", "gpu_utilization_percent"),
+    }
+    added = set(sick.history.logs) - set(well.history.logs)
+    assert set(well.history.logs) < set(sick.history.logs)
+    assert {(line.subject, line.source, line.level) for line in added} == {
+        ("gpu-1", "kernel", "warning")
+    }
+
+
+def test_the_packaged_gpu_incident_fires_on_a_symptom_that_was_there(hot: SimulatedLab) -> None:
+    incident = hot.get_incident()
+    match = re.fullmatch(r"gpu-1 GPU clock below (\d+) MHz", incident.summary)
+    assert match is not None
+    series = hot.get_metric_series("gpu-1", "gpu_clock_mhz", end=incident.fired_at).points
+    *before, fired = series
+    assert fired.at == incident.fired_at
+    assert fired.value < float(match[1]) <= min(point.value for point in before)
+
+
+@pytest.mark.parametrize(
+    ("target", "problem"),
+    [
+        ("nas-1", "host 'nas-1' has no GPU"),
+        ("llm", "no host named 'llm'"),
+        ("pve-9", "no host named 'pve-9'"),
+    ],
+)
+def test_a_throttled_gpu_needs_a_host_with_a_gpu(tmp_path: Path, target: str, problem: str) -> None:
+    with pytest.raises(ScenarioError, match=rf"faults\[0\]\.target: {problem}"):
+        lab_from(tmp_path, f"faults: [{{type: throttled-gpu, target: {target}}}]\n")
+
+
+def test_two_fault_types_share_a_scenario(tmp_path: Path) -> None:
+    both = lab_from(
+        tmp_path,
+        "faults:\n  - {type: failing-disk, target: gpu-1}\n"
+        "  - {type: throttled-gpu, target: gpu-1}\n",
+    )
+    assert values(both, "gpu-1", "disk_io_latency_ms")[-1] > 100
+    assert both.get_gpu_status("gpu-1")[0].clock_mhz < 2000
+
+
+# --- GPU readings have one source: the history ------------------------------
+
+
+@pytest.mark.parametrize("scenario", SCENARIO_FILES, ids=lambda entry: entry.name)
+def test_gpu_status_is_the_last_sample_of_each_series(scenario: Traversable) -> None:
+    lab = SimulatedLab(load_scenario(scenario))
+    for gpu in lab.rack.gpus:
+        (status,) = lab.get_gpu_status(gpu.host)
+        # Every GPU metric has its reading, under the same name.
+        for metric in GPU_METRICS:
+            last = lab.get_metric_series(gpu.host, metric, LAB_CLOCK, LAB_CLOCK).points[0]
+            assert getattr(status, _READING_FIELDS[metric]) == last.value
+
+
+_READING_FIELDS = {
+    "gpu_temperature_c": "temperature_c",
+    "gpu_clock_mhz": "clock_mhz",
+    "gpu_utilization_percent": "utilization_percent",
+    "gpu_memory_used_gib": "memory_used_gib",
+}
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_gpu_without_a_fault_is_healthy_all_day(tmp_path: Path, seed: int) -> None:
+    lab = lab_from(tmp_path, "", seed=seed)
+    (gpu,) = lab.rack.gpus
+    assert max(values(lab, "gpu-1", "gpu_temperature_c")) < gpu.throttle_temperature_c - 10
+    clock = values(lab, "gpu-1", "gpu_clock_mhz")
+    assert gpu.max_clock_mhz * 0.9 < min(clock) <= max(clock) <= gpu.max_clock_mhz
+    assert max(values(lab, "gpu-1", "gpu_utilization_percent")) < 90
+    assert max(values(lab, "gpu-1", "gpu_memory_used_gib")) <= gpu.memory_gib
+
+
+def test_two_gpus_in_one_host_fail_loudly() -> None:
+    # The metrics are named per host, so a second GPU would share the first's.
+    scenario = load_scenario(BASE_SCENARIO)
+    (gpu,) = scenario.rack.gpus
+    rack = scenario.rack.model_copy(update={"gpus": (gpu, gpu.model_copy(update={"index": 1}))})
+    with pytest.raises(ValueError, match="more than one GPU in 'gpu-1'"):
+        SimulatedLab(scenario.model_copy(update={"rack": rack}))
+
+
+# --- The Scenario whose Incident is a false alarm ---------------------------
+
+
+def test_the_false_alarm_is_a_real_symptom_of_nothing() -> None:
+    lab = SimulatedLab(load_scenario(SCENARIOS / "false-alarm.yaml"))
+    assert lab.scenario.faults == ()
+    incident = lab.get_incident()
+    match = re.fullmatch(r"nas-1 disk has (\d+) reallocated sectors", incident.summary)
+    assert match is not None
+    # Real: the count is what the metric shows, and it was reported by a disk check.
+    assert set(values(lab, "nas-1", "disk_reallocated_sectors")) == {float(match[1])}
+    checks = lab.search_logs("nas-1", "smartd", incident.fired_at, incident.fired_at).lines
+    assert len(checks) == 1
+    # Harmless: the count never moved, and nothing else about the disk is off.
+    assert set(values(lab, "nas-1", "disk_pending_sectors")) == {0}
+    assert max(values(lab, "nas-1", "disk_io_latency_ms")) <= 7
+    assert {line.level for line in lab.search_logs().lines} == {"info"}
+
+
 # --- Healthy hosts and containers -------------------------------------------
 
 
-def test_every_host_has_the_same_metrics_healthy_or_not(lab: SimulatedLab) -> None:
-    # If only the target had disk metrics, asking for them would give it away.
-    specs = lab.history.specs
-    assert len({tuple(specs[host.name]) for host in lab.rack.hosts}) == 1
-    assert len({tuple(specs[container.name]) for container in lab.rack.containers}) == 1
+@pytest.mark.parametrize("scenario", SCENARIO_FILES, ids=lambda entry: entry.name)
+def test_the_rack_alone_decides_which_metrics_exist(scenario: Traversable) -> None:
+    # If only a Fault's target had disk or GPU metrics, asking for them would
+    # give it away. So every host has the same ones, plus the GPU ones exactly
+    # where the rack has a GPU, and removing the Faults changes none of it.
+    loaded = load_scenario(scenario)
+    with_gpu = {gpu.host for gpu in loaded.rack.gpus}
+    expected = {
+        host.name: [*HOST_METRICS, *(GPU_METRICS if host.name in with_gpu else ())]
+        for host in loaded.rack.hosts
+    } | {container.name: [*CONTAINER_METRICS] for container in loaded.rack.containers}
+    for faults in (loaded.faults, ()):
+        history = SimulatedLab(loaded.model_copy(update={"faults": faults})).history
+        assert {subject: list(specs) for subject, specs in history.specs.items()} == expected
+        assert set(history.metrics) == {(s, m) for s, names in expected.items() for m in names}
+
+
+def test_a_gpu_metric_of_a_host_without_a_gpu_is_an_error(tmp_path: Path) -> None:
+    # It follows the GPU, not the role: a Scenario can't give a new gpu-box a GPU.
+    added = (
+        "hosts:\n  add:\n    - {name: gpu-2, role: gpu-box, address: 198.51.100.32, "
+        "cpu_cores: 8, memory_gib: 64}\n"
+    )
+    lab = lab_from(tmp_path, added)
+    for host in ("nas-1", "gpu-2"):
+        with pytest.raises(
+            NotModeledError, match=f"metric 'gpu_clock_mhz' is not modeled for '{host}'"
+        ):
+            lab.get_metric_series(host, "gpu_clock_mhz")
 
 
 def test_a_healthy_lab_logs_only_routine_lines(healthy: SimulatedLab) -> None:
