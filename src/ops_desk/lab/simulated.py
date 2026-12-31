@@ -6,7 +6,7 @@ from datetime import datetime
 
 from ops_desk.lab.errors import NotModeledError
 from ops_desk.lab.history import History, generate_history
-from ops_desk.lab.models import Container, Host, Incident, Rack
+from ops_desk.lab.models import Container, Gpu, Host, Incident, Rack
 from ops_desk.lab.scenario import Scenario
 from ops_desk.lab.telemetry import LogSearchResult, MetricSeries
 
@@ -51,12 +51,26 @@ class SimulatedLab:
                 return host
         raise self._not_modeled("host", name, [host.name for host in self.rack.hosts])
 
+    def list_containers(self) -> tuple[Container, ...]:
+        return self.rack.containers
+
     def get_container(self, name: str) -> Container:
         """The container called `name`. Raises `NotModeledError` if the Scenario has none."""
         for container in self.rack.containers:
             if container.name == name:
                 return container
         raise self._not_modeled("container", name, [c.name for c in self.rack.containers])
+
+    def get_gpu_status(self, host: str) -> tuple[Gpu, ...]:
+        """The GPUs in `host`. Raises `NotModeledError` if it has none, or isn't modeled."""
+        self.get_host(host)  # An unknown host is its own error, raised here.
+        gpus = tuple(gpu for gpu in self.rack.gpus if gpu.host == host)
+        if not gpus:
+            with_gpu = ", ".join(sorted({gpu.host for gpu in self.rack.gpus})) or "none"
+            raise NotModeledError(
+                f"no GPU is modeled on host '{host}'; hosts with a GPU: {with_gpu}"
+            )
+        return gpus
 
     def get_metric_series(
         self,

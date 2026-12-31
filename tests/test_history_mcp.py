@@ -120,6 +120,10 @@ FAILING_CALLS: list[tuple[str, dict[str, Any], str]] = [
         "after it ends",
     ),
     ("get_incident", {"incident_id": "INC-9"}, "no Incident has the id 'INC-9'"),
+    ("get_host", {"name": "pve-9"}, "host 'pve-9' is not modeled"),
+    ("get_container", {"name": "wiki"}, "container 'wiki' is not modeled"),
+    ("get_gpu_status", {"host": "pve-9"}, "host 'pve-9' is not modeled"),
+    ("get_gpu_status", {"host": "nas-1"}, "no GPU is modeled on host 'nas-1'"),
 ]
 
 
@@ -136,7 +140,16 @@ async def test_the_reason_for_an_error_reaches_the_client(
 
 def _every_call(lab: SimulatedLab) -> list[Call]:
     """Every tool, with every subject and metric, plus calls that fail."""
-    calls: list[Call] = [("list_hosts", {}), ("search_logs", {}), ("get_incident", {})]
+    calls: list[Call] = [
+        ("list_hosts", {}),
+        ("list_containers", {}),
+        ("search_logs", {}),
+        ("get_incident", {}),
+    ]
+    for host in lab.rack.hosts:
+        # Most hosts have no GPU, so this covers that error too.
+        calls += [("get_host", {"name": host.name}), ("get_gpu_status", {"host": host.name})]
+    calls += [("get_container", {"name": container.name}) for container in lab.rack.containers]
     subjects = [(host.name, HOST_METRICS) for host in lab.rack.hosts]
     subjects += [(container.name, CONTAINER_METRICS) for container in lab.rack.containers]
     for subject, metrics in subjects:
@@ -208,7 +221,6 @@ async def test_the_tool_list_is_the_same_with_and_without_a_fault(client: Client
 
 @pytest.mark.parametrize("read", ["get_host", "get_container"])
 def test_lab_errors_do_not_name_the_scenario(read: str) -> None:
-    # Not Desk tools yet, but their errors are written to be shown by one.
     lab = SimulatedLab(load_scenario(SCENARIOS / "failing-disk.yaml"))
     with pytest.raises(LookupError) as raised:
         getattr(lab, read)("nope")

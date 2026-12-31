@@ -147,6 +147,33 @@ def test_a_scenario_can_remove_a_host_after_its_containers(tmp_path: Path) -> No
     assert host_names(path) == ["pve-1", "pve-2", "pve-3", "nas-1"]
 
 
+def test_removing_a_host_removes_its_gpus(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        "hosts:\n  remove: [gpu-1]\ncontainers:\n  remove: [llm, notebooks]\n",
+    )
+    assert load_scenario(path).rack.gpus == ()
+
+
+def test_a_new_host_reusing_a_removed_name_does_not_inherit_its_gpu(tmp_path: Path) -> None:
+    # The GPU left with the old machine; the new one only shares its name.
+    path = write(
+        tmp_path,
+        """\
+hosts:
+  remove: [gpu-1]
+  add:
+    - {name: gpu-1, role: proxmox-node, address: 198.51.100.31, cpu_cores: 8, memory_gib: 64}
+""",
+    )
+    assert load_scenario(path).rack.gpus == ()
+
+
+def test_changing_a_host_keeps_its_gpus(tmp_path: Path) -> None:
+    path = write(tmp_path, "hosts:\n  change:\n    gpu-1: {memory_gib: 128}\n")
+    assert load_scenario(path).rack.gpus == BASE_RACK.gpus
+
+
 def test_a_scenario_can_change_one_field_of_a_host(tmp_path: Path) -> None:
     scenario = load_scenario(write(tmp_path, "hosts:\n  change:\n    pve-2: {memory_gib: 64}\n"))
     (before,) = (host for host in BASE_RACK.hosts if host.name == "pve-2")

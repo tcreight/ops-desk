@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from ops_desk.lab.render import render
-from ops_desk.lab.scenario import SCENARIOS, load_scenario
+from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 
 CHANGED = """\
@@ -53,6 +53,7 @@ def test_render_has_the_scenario_header_and_the_lab(changed: Path) -> None:
     assert sorted(state) == [
         "containers",
         "faults",
+        "gpus",
         "history",
         "hosts",
         "incidents",
@@ -65,6 +66,12 @@ def test_render_has_the_scenario_header_and_the_lab(changed: Path) -> None:
     }
     assert [host["name"] for host in state["hosts"]] == ["pve-1", "pve-2", "pve-3", "nas-1"]
     assert state["incidents"][0]["subject"] == "pve-2"
+
+
+def test_render_shows_the_gpus() -> None:
+    (gpu,) = json.loads(render(SimulatedLab(load_scenario(BASE_SCENARIO))))["gpus"]
+    assert gpu["host"] == "gpu-1"
+    assert gpu["temperature_c"] == 64
 
 
 def test_render_shows_the_generated_state_not_the_file(changed: Path) -> None:

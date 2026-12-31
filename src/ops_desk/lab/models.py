@@ -36,11 +36,31 @@ class Container(_Frozen):
     service: str
 
 
+class Gpu(_Frozen):
+    """A GPU in one of the rack's hosts: its limits, and its readings at the Lab clock."""
+
+    # The docstring above reaches MCP clients in the tool's output schema, so
+    # this note stays a comment. There is deliberately no "throttled" field: a
+    # Fault is hidden from every Desk tool. A caller compares the readings with
+    # the limits to spot its symptoms.
+    host: str
+    index: int  # The GPU's position in its host, counted from 0.
+    model: str
+    memory_gib: int
+    max_clock_mhz: int
+    throttle_temperature_c: int
+    temperature_c: int
+    clock_mhz: int
+    utilization_percent: int
+    memory_used_gib: int
+
+
 class Rack(_Frozen):
-    """A whole rack: its hosts and the containers they run."""
+    """A whole rack: its hosts, the containers they run and the GPUs in them."""
 
     hosts: tuple[Host, ...]
     containers: tuple[Container, ...]
+    gpus: tuple[Gpu, ...]
 
 
 class Fault(_Frozen):
