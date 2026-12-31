@@ -1,0 +1,102 @@
+"""Investigate one Incident: `uv run oncall` (see README)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from ops_desk.oncall.claude import ClaudeModel, api_key_from
+from ops_desk.oncall.config import (
+    DEFAULT_DESK_URL,
+    DEFAULT_MAX_TOOL_CALLS,
+    DEFAULT_MODEL,
+    AgentConfig,
+)
+from ops_desk.oncall.desk_client import connect_to_desk
+from ops_desk.oncall.errors import CannotInvestigateError
+from ops_desk.oncall.investigate import investigate
+from ops_desk.oncall.model import Model
+from ops_desk.oncall.records import Investigation
+from ops_desk.oncall.report import render
+
+EXIT_NO_FINDING = 1
+EXIT_NOT_STARTED = 2
+
+
+@dataclass(frozen=True)
+class OncallArgs:
+    desk_url: str
+    # None means the Desk's only Incident.
+    incident_id: str | None
+    config: AgentConfig
+
+
+def _tool_call_limit(text: str) -> int:
+    limit = int(text)
+    if limit < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return limit
+
+
+def parse_args(argv: Sequence[str] | None = None) -> OncallArgs:
+    parser = argparse.ArgumentParser(
+        prog="oncall",
+        description="Investigate one Incident on a Desk and print a Finding. "
+        "The model's API key is read from ANTHROPIC_API_KEY.",
+    )
+    parser.add_argument(
+        "--desk", default=DEFAULT_DESK_URL, help="the Desk's MCP endpoint (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--incident",
+        default=None,
+        help="id of the Incident; needed only when the Desk has more than one",
+    )
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL, help="Claude model id (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--max-tool-calls",
+        type=_tool_call_limit,
+        default=DEFAULT_MAX_TOOL_CALLS,
+        help="most tool calls the agent may make (default: %(default)s)",
+    )
+    namespace = parser.parse_args(argv)
+    # argparse hands back untyped attributes; copy them into a typed record.
+    incident_id: str | None = namespace.incident
+    return OncallArgs(
+        desk_url=str(namespace.desk),
+        incident_id=incident_id,
+        config=AgentConfig(
+            model=str(namespace.model), max_tool_calls=int(namespace.max_tool_calls)
+        ),
+    )
+
+
+async def run(args: OncallArgs, model: Model) -> Investigation:
+    async with connect_to_desk(args.desk_url) as desk:
+        # The agent fetches the Incident to start from. It isn't one of the
+        # model's tool calls, so it doesn't count towards Time to diagnose.
+        incident = await desk.get_incident(args.incident_id)
+        return await investigate(incident, desk, model, args.config)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    try:
+        model = ClaudeModel(args.config.model, api_key_from(os.environ))
+        investigation = asyncio.run(run(args, model))
+    except CannotInvestigateError as error:
+        sys.stderr.write(f"oncall: {error}\n")
+        raise SystemExit(EXIT_NOT_STARTED) from error
+    sys.stdout.write(render(investigation))
+    if investigation.finding is None:
+        raise SystemExit(EXIT_NO_FINDING)
+
+
+if __name__ == "__main__":
+    main()

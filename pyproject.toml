@@ -8,6 +8,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Tyler Creighton" }]
 dependencies = [
+    "anthropic>=2.25,<3",
     "fastapi>=0.168",
     "mcp>=2.4,<3",
     "pydantic>=2.14.4",
@@ -20,6 +21,8 @@ dependencies = [
 desk = "ops_desk.desk.__main__:main"
 # `uv run scenario render <file>` prints a Scenario's generated state.
 scenario = "ops_desk.lab.cli:main"
+# `uv run oncall` investigates an Incident on a running Desk.
+oncall = "ops_desk.oncall.cli:main"
 
 [dependency-groups]
 # `uv sync` installs this group by default, so a fresh clone gets every gate.

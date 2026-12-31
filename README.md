@@ -44,6 +44,76 @@ Every tool is read-only (ADR-0002):
 
 Asking for a host, container, metric or Incident the Scenario doesn't model, or for the GPUs of a host that has none, is a tool error that says what does exist. So is an argument the tool doesn't have. A time window must fall inside the Scenario's history, which is the 24 hours up to its Lab clock. Only a log search can return an empty result, when nothing matches.
 
+## Investigate an Incident
+
+The On-call agent is a separate MCP client of the Desk (ADR-0004). Give it a Desk and an Incident, and it calls the Desk's tools until it can write a Finding. It only diagnoses: any fix is a Recommended action for a human (ADR-0002).
+
+Start a Desk on a Scenario with an Incident, then run the agent in a second terminal:
+
+```bash
+uv run desk --scenario src/ops_desk/scenarios/failing-disk.yaml
+```
+
+```bash
+export ANTHROPIC_API_KEY=...            # the agent pays for its own model calls; the Desk never sees the key
+uv run oncall --incident INC-1
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--desk` | `http://127.0.0.1:8000/mcp` | the Desk's MCP endpoint |
+| `--incident` | the Desk's only Incident | which Incident to investigate; needed when there is more than one |
+| `--model` | `claude-sonnet-5-5` | the Claude model |
+| `--max-tool-calls` | `30` | the most tool calls the agent may make |
+
+When the agent has used all its tool calls, it gets one last turn to write a Finding from what it has, and the output says so. Cost is worked out from the list prices in `src/ops_desk/oncall/prices.py`. For a model that isn't listed there, it is reported as unknown.
+
+The exit code is 0 for a Finding, 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached.
+
+### Sample output
+
+**This is a scripted run, not a live one.** The tool calls ran against a real local Desk on the `failing-disk` Scenario. The model's side (which tools to call, the Finding, the token counts) was written by hand in `tests/scripted_model.py`, and the times come from a test clock. A test keeps this sample identical to what the agent prints.
+
+```text
+Incident INC-1: pve-3 disk I/O latency above 200 ms (fired 2026-12-01T01:30:00+00:00, about pve-3)
+
+# Tool calls
+
+1. get_metric_series(subject="pve-3", metric="disk_io_latency_ms") [0.25 s]
+2. search_logs(subject="pve-3") [0.25 s]
+3. list_containers() [0.25 s]
+4. get_metric_series(subject="pve-3", metric="disk_reallocated_sectors") [0.25 s]
+5. get_metric_series(subject="pve-2", metric="disk_io_latency_ms") [0.25 s]
+
+# Finding
+
+## Diagnosis
+
+The disk sda in pve-3 is failing. Confidence is high: latency, sector counts and kernel errors all worsen together, and only on this host. The database, cache, media and backups containers run there and are at risk.
+
+## Evidence
+
+- Disk I/O latency on pve-3 held at 5 to 7 ms until 2026-11-30T18:00Z, then climbed to 308.3 ms at 2026-12-01T03:00Z.
+- Reallocated sectors on pve-3 rose from 2 to 86 over the same hours.
+- The kernel on pve-3 has logged repeated read I/O errors on sda since 2026-11-30T19:46Z, and smartd reports 33 unreadable (pending) sectors.
+- pve-2, the same kind of host, never went above 3.4 ms.
+
+## Recommended actions
+
+1. Check that the latest backups are good and are stored somewhere other than pve-3.
+2. Move the database, cache, media and backups containers to another node.
+3. Replace sda in pve-3.
+
+# Time to diagnose
+
+Model:         claude-sonnet-5-5
+Tool calls:    5
+Input tokens:  25,309 (13,400 read from cache, 11,900 written to it)
+Output tokens: 1,170
+Cost:          $0.0428
+Wall time:     2.8 s
+```
+
 ## Scenarios
 
 A Scenario is a short YAML file that lists only what differs from the Base rack (ADR-0006):
