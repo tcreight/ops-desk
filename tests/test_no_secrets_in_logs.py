@@ -1,11 +1,13 @@
-"""No token or API key ever reaches a log line, whole or in part.
+"""No token or API key ever reaches a log line or a trace, whole or in part.
 
 Both commands run as real processes, at debug level, through what works and what
 fails, and every line they write is searched. The safety net (`logs._mask`) is
-off, because it would hide a leak in what is meant to be the guarantee.
+off, because it would hide a leak in what is meant to be the guarantee. Both also
+send their spans to a collector here, and everything it receives is searched: names,
+attributes, events, status and resource.
 
-`test_this_check_finds_a_leak` runs the same thing with ordinary logging instead,
-and must find the secrets.
+`test_this_check_finds_a_leak` runs the same thing with ordinary logging and
+ordinary tracing instead, and must find the secrets.
 """
 
 from __future__ import annotations
@@ -27,6 +29,8 @@ import pytest
 from mcp import Client
 from mcp.client.oauth import BearerAuth
 
+from ops_desk.tracing import ATTRIBUTES
+from tests.fake_collector import FakeCollector, running_collector, values
 from tests.fake_issuer import FakeIssuer, running_issuer
 from tests.helpers import leaked_parts, log_lines
 from tests.serving import free_port
@@ -37,11 +41,19 @@ ROOT = Path(__file__).parents[1]
 SCENARIO = "failing-disk"
 
 # What each process does before it starts. `ordinary` is the logging that both
-# commands had before: the libraries' own text, with tracebacks.
+# commands had before: the libraries' own text, with tracebacks. It also hands our
+# tracer provider to everyone, which is how the MCP SDK's own spans get out.
 SAFE = "logs._mask = lambda line: line"
 ORDINARY = (
     "import logging\n"
-    "logs.configure = lambda *_, **__: logging.basicConfig(level=logging.DEBUG, force=True)"
+    "logs.configure = lambda *_, **__: logging.basicConfig(level=logging.DEBUG, force=True)\n"
+    "from opentelemetry import trace\n"
+    "from ops_desk import tracing\n"
+    "start = tracing.start\n"
+    "def share(*args, **options):\n"
+    "    start(*args, **options)\n"
+    "    trace.set_tracer_provider(tracing._tracing.provider)\n"
+    "tracing.start = share"
 )
 
 # A Desk with two faults of its own: a tool that crashes, and a crash while a
@@ -125,9 +137,16 @@ def environment(**extra: str) -> dict[str, str]:
     return kept | {"ANTHROPIC_LOG": "debug", "PYTHONPATH": str(ROOT)} | extra
 
 
+def tracing_to(collector: FakeCollector, headers: str) -> dict[str, str]:
+    return {
+        "OTEL_EXPORTER_OTLP_ENDPOINT": collector.url,
+        "OTEL_EXPORTER_OTLP_HEADERS": headers,
+    }
+
+
 @contextmanager
 def running_desk_process(
-    issuer: FakeIssuer, logging: str, token: str, crash_token: str
+    issuer: FakeIssuer, logging: str, token: str, crash_token: str, tracing: dict[str, str]
 ) -> Generator[list[str]]:
     """A Desk in a process of its own. All its output is in the list afterwards."""
     base_url = issuer.resource.removesuffix("/mcp")
@@ -140,7 +159,7 @@ def running_desk_process(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        env=environment(TEST_TOKEN=token, TEST_CRASH_TOKEN=crash_token),
+        env=environment(TEST_TOKEN=token, TEST_CRASH_TOKEN=crash_token, **tracing),
         cwd=ROOT,
     )
     output: list[str] = []
@@ -161,7 +180,7 @@ def running_desk_process(
 
 
 async def run_agent(
-    issuer: FakeIssuer, logging: str, how: str, key: str, token: str
+    issuer: FakeIssuer, logging: str, how: str, key: str, token: str, tracing: dict[str, str]
 ) -> subprocess.CompletedProcess[str]:
     def run() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -169,7 +188,9 @@ async def run_agent(
             + ["--desk", issuer.resource, "--log-level", "debug"],
             capture_output=True,
             text=True,
-            env=environment(TEST_HOW=how, ANTHROPIC_API_KEY=key, ONCALL_DESK_TOKEN=token),
+            env=environment(
+                TEST_HOW=how, ANTHROPIC_API_KEY=key, ONCALL_DESK_TOKEN=token, **tracing
+            ),
             cwd=ROOT,
             check=False,
             timeout=60,
@@ -219,28 +240,33 @@ def leaks(output: str, wanted: list[str]) -> set[str]:
 
 
 async def run_everything(
-    issuer: FakeIssuer, logging: str
+    issuer: FakeIssuer, logging: str, collector: FakeCollector
 ) -> tuple[str, dict[str, subprocess.CompletedProcess[str]], list[str]]:
     """What the Desk wrote, how each run of the agent went, and every secret there was."""
     # Random, so that no pattern could know it.
-    key = secrets.token_hex(24)
+    key, tracing_key = secrets.token_hex(24), secrets.token_hex(24)
+    tracing = tracing_to(collector, f"x-honeycomb-team={tracing_key}")
     token, crash_token = issuer.token(), issuer.token()
     agents: dict[str, subprocess.CompletedProcess[str]] = {}
-    with running_desk_process(issuer, logging, token, crash_token) as output:
+    with running_desk_process(issuer, logging, token, crash_token, tracing) as output:
         await misuse(issuer, crash_token)
         for how in ("works", "refused", "unreachable", "crash"):
-            agents[how] = await run_agent(issuer, logging, how, key, token)
+            # A header without its name. The exporter complains and quotes it.
+            malformed = tracing_to(collector, tracing_key)
+            settings = malformed if how == "unreachable" else tracing
+            agents[how] = await run_agent(issuer, logging, how, key, token, settings)
         # Last: from here on the Desk can't check a token it hasn't seen the key of.
         issuer.jwks_status = 500
         issuer.rotate_key()
         with pytest.raises(BaseException):  # noqa: B017 - whatever the client makes of it
             async with Client(issuer.resource, auth=BearerAuth(issuer.token())) as client:
                 await client.list_tools()
-    return output[0], agents, [key, *issuer.secrets]
+    return output[0], agents, [key, tracing_key, *issuer.secrets]
 
 
-async def test_no_secret_reaches_a_log_line(issuer: FakeIssuer) -> None:
-    desk, agents, wanted = await run_everything(issuer, SAFE)
+async def test_no_secret_reaches_a_log_line_or_a_trace(issuer: FakeIssuer) -> None:
+    with running_collector() as collector:
+        desk, agents, wanted = await run_everything(issuer, SAFE, collector)
 
     # First, that all of it did happen and was logged.
     desk_lines = log_lines(desk)
@@ -274,10 +300,27 @@ async def test_no_secret_reaches_a_log_line(issuer: FakeIssuer) -> None:
     # Nor does the agent's log ever name the Scenario.
     assert all(SCENARIO not in run.stderr for run in agents.values())
 
+    # The same goes for the spans: that they are all there, and what isn't in them.
+    in_desk = {str(values(span.attributes)["ops_desk.outcome"]) for span in collector.spans("desk")}
+    assert in_desk == {"ok", "caller_error", "crash"}
+    in_agent = [span for span in collector.spans("oncall") if span.name == "invoke_agent oncall"]
+    endings = sorted(str(values(span.attributes)["ops_desk.outcome"]) for span in in_agent)
+    assert endings == ["finding", "finding", "no_finding", "no_finding"]
+    assert "opentelemetry.util.re" in {line["logger"] for line in agent_lines["unreachable"]}
+    assert leaks(collector.text(), wanted) == set()
+    for span in [*collector.spans("desk"), *collector.spans("oncall")]:
+        assert set(values(span.attributes)) <= ATTRIBUTES
+        assert (list(span.events), span.status.message, span.trace_state) == ([], "", "")
+    assert SCENARIO in collector.text("desk")
+    assert SCENARIO not in collector.text("oncall")
+
 
 async def test_this_check_finds_a_leak(issuer: FakeIssuer) -> None:
-    desk, agents, wanted = await run_everything(issuer, ORDINARY)
-    key, token, crash_token, *_ = wanted
+    with running_collector() as collector:
+        desk, agents, wanted = await run_everything(issuer, ORDINARY, collector)
+    key, tracing_key, token, crash_token, *_ = wanted
     assert {token, crash_token} <= leaks(desk, wanted)
     for how in ("unreachable", "crash"):
         assert key in leaks(agents[how].stderr, wanted), how
+    assert tracing_key in leaks(agents["unreachable"].stderr, wanted)
+    assert leaks(collector.text("desk"), wanted)

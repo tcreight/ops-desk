@@ -61,6 +61,7 @@ FIELDS = frozenset(
         "port",
         "auth",
         "allowed_users",
+        "tracing",
         # The On-call agent
         "model",
         "tool_calls",
@@ -114,17 +115,21 @@ def get_logger(name: str) -> BoundLogger:
 
 
 @contextmanager
-def use_trace_id(trace_id: str) -> Generator[None]:
+def use_trace_id(trace_id: str, *, and_after_a_crash: bool = False) -> Generator[None]:
     """Put `trace_id` on every line logged inside, libraries' lines included.
 
-    This is the one place that sets it. Nothing does yet; OpenTelemetry will (#13).
-    Tasks and worker threads started inside get it too.
+    This is the one place that sets it. Tasks and worker threads started inside get
+    it too. With `and_after_a_crash`, an exception leaves it set, for whoever logs
+    that exception further out. Only for a task that ends right after.
     """
     token = _trace_id.set(trace_id)
     try:
         yield
-    finally:
-        _trace_id.reset(token)
+    except BaseException:
+        if not and_after_a_crash:
+            _trace_id.reset(token)
+        raise
+    _trace_id.reset(token)
 
 
 def add_level_option(parser: argparse.ArgumentParser, variable: str, default: str) -> None:

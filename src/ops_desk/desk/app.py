@@ -9,10 +9,12 @@ from fastapi import FastAPI
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.routing import Route
 
+from ops_desk import tracing
 from ops_desk.desk.access_tokens import AnswerRefusals
 from ops_desk.desk.auth import AuthSettings
 from ops_desk.desk.mcp_server import build_mcp_server
 from ops_desk.desk.request_log import LogRequests
+from ops_desk.desk.request_trace import TraceRequests
 from ops_desk.lab.backend import LabBackend
 
 MCP_PATH = "/mcp"
@@ -66,8 +68,11 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         # Starlette never runs a mounted app's lifespan, so the outer app has
         # to start the SDK's session manager itself.
-        async with mcp_server.session_manager.run():
-            yield
+        # The last spans are sent here because this is the last code that runs: on a
+        # signal, uvicorn ends the process itself, before `uvicorn.run` returns.
+        with tracing.flushed_at_the_end():
+            async with mcp_server.session_manager.run():
+                yield
 
     app = FastAPI(title="ops-desk", lifespan=lifespan)
 
@@ -93,4 +98,5 @@ def create_app(
     app.add_middleware(
         LogRequests, known_paths={route.path for route in routes}, quiet_path=HEALTH_PATH
     )
+    app.add_middleware(TraceRequests)
     return app

@@ -180,11 +180,38 @@ Both commands write their logs to stderr, one JSON object per line:
 
 - **The Desk** logs each request and each tool call. A tool call's `outcome` is `ok`, `caller_error` (the caller asked for something that isn't there), `crash` or `cancelled`. A refused request (401, 403, 421 or 503) has a `reason`. Health checks that pass aren't logged. Every line names the Scenario, so don't show the Desk's logs to whoever is being tested on it.
 - **The On-call agent** prints its record of the Investigation to stdout, as in the [sample](#sample-output), and never a log line. It logs only warnings by default, such as why an Investigation stopped without a Finding. To see each tool call, run `uv run oncall --log-level info 2>oncall.jsonl`. Its outcomes are `ok`, `tool_error`, `stopped` (the Desk went away or refused) and `interrupted`. When the agent can't start, it says so on stderr in plain text, and so does the browser login.
-- **`trace_id`** is on a line once something sets it. Nothing does yet (#13).
+- **`trace_id`** is on every line about an Investigation while [tracing](#tracing) is on, the same on both sides. The Desk also has one on its lines about any other request.
 
 No log line holds a token, an API key, a tool's arguments or its result. Lines are built only from parts that can't hold one (`src/ops_desk/logs.py`): our own lines have a fixed list of fields, library lines have the library's fixed text without the values, and exceptions have their type and place without their text. So a `%s` in an `event` is what it should look like, and `where` says which line of code to read. At `debug`, the libraries' routine lines show too, but never their debug lines, whatever `ANTHROPIC_LOG` says.
 
 To log a new field, add its name to `FIELDS` in that file. For an exception's text while developing, use a debugger or a test.
+
+## Tracing
+
+Both commands can send OpenTelemetry traces to any backend that takes OTLP over HTTP, such as Honeycomb. An Investigation is one trace, across both processes:
+
+```text
+invoke_agent oncall                  the Investigation, in the agent
+├─ tools/call get_incident           a tool call, as the agent sees it
+│  └─ tools/call get_incident        the same call, inside the Desk
+├─ chat claude-sonnet-5-5            a model call
+├─ tools/call get_metric_series
+│  └─ tools/call get_metric_series
+└─ chat claude-sonnet-5-5
+```
+
+Tracing is off until an endpoint is set, and then costs nothing. Set these for each command:
+
+| Variable | Meaning |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | the backend's address, for example `https://api.honeycomb.io`; `/v1/traces` is added |
+| `OTEL_EXPORTER_OTLP_HEADERS` | what the backend wants as a key, for example `x-honeycomb-team=<key>`; it's a secret |
+
+- **What a span holds:** the tool or model name, the outcome, the type of an error, and in the agent also the tokens, the cost and the Incident's id. A cost that isn't known is left out. The Desk's spans name the Scenario, so don't show them to whoever is being tested on it. The agent's never do.
+- **What it doesn't hold:** tool arguments and results, prompts, the Finding, error messages, headers and URLs. As with the logs, spans are built from a fixed list of attributes, `Attribute` in `src/ops_desk/tracing.py`. The spans that the MCP and Anthropic SDKs can make stay off, because they can hold such text.
+- **Names** follow OpenTelemetry's [conventions for generative AI and MCP](https://github.com/open-telemetry/semantic-conventions-genai), which are still in development. What they don't cover starts with `ops_desk.`.
+- **Who can cause a span:** only a caller of a tool, so with auth on, only an allowed user. A Desk without auth that others can reach isn't traced at all, whatever is set, because strangers could run up the bill. The Desk joins the trace a caller names, but takes only the two IDs from it.
+- **If the backend is slow or down,** nothing waits for it. When a command stops, it takes at most 3 seconds to send its last spans. The Desk does so when it gets SIGTERM too, but the agent does only for a normal end, a failure or Ctrl-C. Problems with sending are in the logs.
 
 ## Deploy to Fly.io
 
@@ -256,6 +283,32 @@ These steps follow the WorkOS docs and haven't been tried yet. Two things the do
 7. When that has deployed, run the command from step 4 again. It should end in a Finding.
 
 To shut someone out, set `DESK_ALLOWED_USERS` again without their id and run `gh workflow run CI --ref main`. If they were the only user, set it to `nobody-yet`: with an empty list the deploy fails, and the Desk already running still lets them in. They are shut out once that run has deployed, not before.
+
+### Turn on tracing
+
+One-time setup in [Honeycomb](https://ui.honeycomb.io), after "Turn on auth" above. These steps follow the Honeycomb docs and haven't been tried yet.
+
+1. Open the environment menu at the top left, then **Manage Environments**, and choose an environment. Under **API Keys → Ingest**, select **Create Ingest API Key**, with **Can create services/datasets** ticked. Copy the key, which is shown only once.
+2. Tell CI about it. The second line asks for the value: enter `x-honeycomb-team=<key>`.
+
+   ```bash
+   gh variable set OTEL_EXPORTER_OTLP_ENDPOINT --body https://api.honeycomb.io    # EU: https://api.eu1.honeycomb.io
+   gh secret set OTEL_EXPORTER_OTLP_HEADERS
+   gh workflow run CI --ref main
+   ```
+
+3. When that has deployed, run an Investigation with the same two settings. `read` keeps the key out of the shell's history; enter `x-honeycomb-team=<key>` again:
+
+   ```bash
+   export ANTHROPIC_API_KEY=...
+   export OTEL_EXPORTER_OTLP_ENDPOINT=https://api.honeycomb.io
+   read -rs OTEL_EXPORTER_OTLP_HEADERS && export OTEL_EXPORTER_OTLP_HEADERS
+   uv run oncall --desk https://<app name>.fly.dev/mcp --incident INC-1
+   ```
+
+4. In Honeycomb, open the newest trace in the `oncall` dataset. It should have spans from both `oncall` and `desk`. The Desk sends its spans every few seconds, so they can come a little later.
+
+To turn it off, run `gh variable delete OTEL_EXPORTER_OTLP_ENDPOINT`, then `gh workflow run CI --ref main`.
 
 ### Size and cost
 
