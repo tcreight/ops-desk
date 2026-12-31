@@ -9,7 +9,8 @@
 primary_region = "iad"
 
 # Fly sends SIGINT by default. kill_timeout must stay above
-# SHUTDOWN_TIMEOUT_SECONDS in src/ops_desk/desk/__main__.py.
+# SHUTDOWN_TIMEOUT_SECONDS in src/ops_desk/desk/__main__.py plus
+# FLUSH_TIMEOUT_SECONDS in src/ops_desk/tracing.py, which comes after it.
 kill_signal = "SIGTERM"
 kill_timeout = 10
 

@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from typing import Literal
 
 from ops_desk.logs import get_logger
+from ops_desk.oncall.errors import InvestigationStoppedError
 from ops_desk.oncall.model import ToolSpec
 from ops_desk.oncall.records import Investigation, ToolCall
 
@@ -31,6 +32,20 @@ def log_tool_call(call: ToolCall, outcome: CallOutcome, tools: Sequence[ToolSpec
         tool=call.name if known else "(unknown)",
         outcome=outcome,
         seconds=round(call.seconds, 4),
+    )
+
+
+def log_stopped(error: InvestigationStoppedError) -> None:
+    """Say what kind of thing ended the Investigation without a Finding.
+
+    A warning, so that it shows by default. What the error says is in the record,
+    and may quote the model or its API. The log has only the type and place of it
+    and of what caused it.
+    """
+    _log.warning(
+        "investigation stopped",
+        error_type=type(error.__cause__ or error).__name__,
+        exc_info=error,
     )
 
 

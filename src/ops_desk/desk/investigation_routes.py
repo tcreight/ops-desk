@@ -46,14 +46,23 @@ _log = get_logger(__name__)
 
 INVESTIGATIONS_PATH = "/investigations"
 
-# For the whole body, so a slow trickle can't hold up the next report for long.
+# For the whole body, so a slow trickle can't hold up the next report for long, and
+# for each wait within it, because a client that has stalled is unlikely to go on.
 READ_TIMEOUT_SECONDS = 30
+STALL_TIMEOUT_SECONDS = 5
 
 NO_AUTH = (
     "This Desk doesn't store Investigations, because it runs without auth and so"
     " can't tell who reported one."
 )
 NO_DATABASE = f"This Desk doesn't store Investigations: {DATABASE_VARIABLE} is not set."
+
+
+def why_not_storing(store: InvestigationStore | None, *, has_auth: bool) -> str | None:
+    """The one place that decides it: storing takes both auth and a database."""
+    if not has_auth:
+        return NO_AUTH
+    return NO_DATABASE if store is None else None
 
 
 def investigations_route(
@@ -64,14 +73,17 @@ def investigations_route(
 ) -> Route:
     """The route, behind the same token checks as the MCP endpoint.
 
-    Without a `verifier` the Desk has no auth, and then nobody may write,
-    whether or not there is a `store`. `resource` is what tokens are issued for.
+    `verifier` is None if the Desk has no auth. `resource` is what tokens are issued for.
     """
-    if verifier is None:
-        endpoint: ASGIApp = _NotStoring(NO_AUTH)
-        checks: list[Middleware] = []
+    why_not = why_not_storing(store, has_auth=verifier is not None)
+    endpoint: ASGIApp
+    if why_not is not None:
+        endpoint = _NotStoring(why_not)
     else:
-        endpoint = _NotStoring(NO_DATABASE) if store is None else _StoreReports(lab, store)
+        assert store is not None
+        endpoint = _StoreReports(lab, store)
+    checks: list[Middleware] = []
+    if verifier is not None:
         resource_url = AnyHttpUrl(resource)
         checks = [
             Middleware(AnswerRefusals),
@@ -83,7 +95,7 @@ def investigations_route(
                 RequireAuthMiddleware,
                 # Asked for only where it is advertised. Without storage, a
                 # "missing scope" would send people off to log in for nothing.
-                required_scopes=[] if store is None else [INVESTIGATIONS_WRITE],
+                required_scopes=[] if why_not else [INVESTIGATIONS_WRITE],
                 resource_metadata_url=build_resource_metadata_url(resource_url),
             ),
         ]
@@ -171,8 +183,12 @@ async def _body_of(request: Request) -> bytes | Response:
         return too_large
     body = bytearray()
     try:
-        with anyio.fail_after(READ_TIMEOUT_SECONDS):
+        with (
+            anyio.fail_after(READ_TIMEOUT_SECONDS),
+            anyio.fail_after(STALL_TIMEOUT_SECONDS) as stall,
+        ):
             async for chunk in request.stream():
+                stall.deadline = anyio.current_time() + STALL_TIMEOUT_SECONDS
                 body += chunk
                 if len(body) > MAX_REPORT_BYTES:
                     return too_large

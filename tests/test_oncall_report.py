@@ -245,7 +245,7 @@ async def test_a_desk_that_recovers_gets_the_very_same_report_again() -> None:
     desk = Answers(503, 502, 201)
     async with desk.serve() as url:
         outcome = await report(url)
-    assert outcome == ReportOutcome("stored on the Desk as Investigation an-id", failed=False)
+    assert outcome == ReportOutcome("stored", "stored on the Desk as Investigation an-id")
     assert len(desk.bodies) == 3
     # The same bytes, so the same report_id, which is what the Desk goes by.
     assert len(set(desk.bodies)) == 1
@@ -258,7 +258,7 @@ async def test_a_refusal_is_tried_again_only_if_that_can_help(status: int, attem
     desk = Answers(*[status] * attempts)
     async with desk.serve() as url:
         outcome = await report(url)
-    assert outcome.failed
+    assert outcome.status == "failed"
     assert f"the Desk answered {status}" in outcome.message
     assert len(desk.bodies) == attempts
 
@@ -267,8 +267,7 @@ async def test_a_refusal_is_tried_again_only_if_that_can_help(status: int, attem
 async def test_a_desk_from_before_there_was_storage_is_not_an_error(status: int) -> None:
     async with Answers(status).serve() as url:
         outcome = await report(url)
-    assert outcome.no_storage
-    assert not outcome.failed
+    assert outcome.status == "no_storage"
 
 
 async def test_a_redirect_is_not_followed() -> None:
@@ -278,14 +277,52 @@ async def test_a_redirect_is_not_followed() -> None:
         elsewhere.serve() as other,
         Answers(307, headers={"Location": other}).serve() as url,
     ):
-        assert (await report(url)).failed
+        assert (await report(url)).status == "failed"
     assert elsewhere.bodies == []
 
 
 async def test_a_desk_that_is_gone_is_a_message_and_not_a_crash() -> None:
     outcome = await report(f"http://127.0.0.1:{free_port()}/mcp")
-    assert outcome.failed
+    assert outcome.status == "failed"
     assert "can't reach the Desk at" in outcome.message
+
+
+@pytest.mark.parametrize("answers", [True, False])
+async def test_a_wait_is_announced_and_has_an_end(
+    answers: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(desk_report, "SAY_SO_AFTER_SECONDS", 0.2)
+    monkeypatch.setattr(desk_report, "TOTAL_TIMEOUT_SECONDS", 20 if answers else 0.6)
+    done = anyio.Event()
+
+    async def slow(_: Request) -> Response:
+        with anyio.move_on_after(0.5 if answers else 10):
+            await done.wait()
+        return JSONResponse({"id": "an-id"}, 201)
+
+    said: list[str] = []
+    port = free_port()
+    async with serving(Starlette(routes=[Route("/{_:path}", slow, methods=["POST"])]), port):
+        url = f"http://127.0.0.1:{port}/mcp"
+        login = desk_login(os.environ, url, may_ask=False)
+        outcome = await anyio.to_thread.run_sync(
+            report_to_desk, failed_investigation(), url, login, lambda: said.append("waiting")
+        )
+        done.set()
+    assert said == ["waiting"]
+    assert outcome.status == ("stored" if answers else "failed")
+    assert answers or "no answer from the Desk" in outcome.message
+
+
+async def test_a_quick_answer_is_not_announced() -> None:
+    said: list[str] = []
+    async with Answers(201).serve() as url:
+        login = desk_login(os.environ, url, may_ask=False)
+        await anyio.to_thread.run_sync(
+            report_to_desk, failed_investigation(), url, login, lambda: said.append("waiting")
+        )
+        await anyio.sleep(0.05)
+    assert said == []
 
 
 def test_ctrl_c_while_reporting_does_not_lose_the_message(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -297,7 +334,7 @@ def test_ctrl_c_while_reporting_does_not_lose_the_message(monkeypatch: pytest.Mo
     outcome = report_to_desk(
         failed_investigation(), url, desk_login(os.environ, url, may_ask=False)
     )
-    assert outcome.failed
+    assert outcome.status == "failed"
     assert "interrupted" in outcome.message
 
 

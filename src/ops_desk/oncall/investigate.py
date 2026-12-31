@@ -12,7 +12,13 @@ from pydantic import ValidationError
 from ops_desk.oncall.config import AgentConfig
 from ops_desk.oncall.desk_client import DeskTools, ToolOutcome
 from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
-from ops_desk.oncall.investigation_log import CallOutcome, log_finished, log_tool_call
+from ops_desk.oncall.investigation_log import (
+    CallOutcome,
+    log_finished,
+    log_stopped,
+    log_tool_call,
+)
+from ops_desk.oncall.investigation_trace import trace_investigation
 from ops_desk.oncall.model import Model, ModelTurn, ToolReply, ToolRequest
 from ops_desk.oncall.prices import cost_usd
 from ops_desk.oncall.prompt import LIMIT_REACHED_NOTE, NOT_RUN, SYSTEM_PROMPT, opening_message
@@ -20,6 +26,7 @@ from ops_desk.oncall.records import (
     Finding,
     Incident,
     Investigation,
+    Remark,
     TimeToDiagnose,
     TokenUsage,
     ToolCall,
@@ -43,6 +50,15 @@ async def investigate(
     Investigation fails or is cancelled, because the tool calls and tokens were
     spent either way. Reading the Incident is the record's first tool call.
     """
+    with trace_investigation(desk, model) as trace:
+        return trace.finished(
+            await _investigate(incident_id, trace.desk, trace.model, config, clock)
+        )
+
+
+async def _investigate(
+    incident_id: str | None, desk: DeskTools, model: Model, config: AgentConfig, clock: Clock
+) -> Investigation:
     started = clock()
     progress = _Progress(desk, config.max_tool_calls, clock)
     incident = await progress.read_incident(incident_id)
@@ -52,6 +68,7 @@ async def investigate(
         finding = await progress.diagnose(incident, model)
     except InvestigationStoppedError as error:
         failure = str(error)
+        log_stopped(error)
     except asyncio.CancelledError:
         # Ctrl-C arrives as a cancellation (asyncio.run). Taking it back lets
         # the record reach the caller.
@@ -63,6 +80,7 @@ async def investigate(
         model=model.name,
         max_tool_calls=config.max_tool_calls,
         tool_calls=tuple(progress.tool_calls),
+        remarks=tuple(progress.remarks),
         finding=finding,
         failure=failure,
         time_to_diagnose=TimeToDiagnose(
@@ -83,7 +101,9 @@ class _Progress:
         self._desk = desk
         self._max_tool_calls = max_tool_calls
         self._clock = clock
+        self._turn = 0
         self.tool_calls: list[ToolCall] = []
+        self.remarks: list[Remark] = []
         self.tokens = TokenUsage()
         self.billed_tokens = TokenUsage()
 
@@ -140,6 +160,9 @@ class _Progress:
         if turn.cut_short is not None:
             # Checked before its tool requests: they may be cut off too.
             raise InvestigationStoppedError(turn.cut_short)
+        self._turn += 1
+        if turn.remark:
+            self.remarks.append(Remark(turn=self._turn, text=turn.remark))
         return turn
 
     async def _reply_to(self, request: ToolRequest) -> ToolReply:
@@ -164,6 +187,7 @@ class _Progress:
             raise
         finally:
             call = ToolCall(
+                turn=self._turn,
                 name=name,
                 arguments=arguments,
                 result=outcome.text,

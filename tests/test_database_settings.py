@@ -105,7 +105,10 @@ def test_checking_the_settings_does_not_connect(
     main(["--check"])
     error = capsys.readouterr().err
     # On this machine without auth, as with a plain `uv run desk`.
-    assert "storage: OFF. Without auth, nobody may store an Investigation." in error
+    assert (
+        "storage: OFF. This Desk doesn't store Investigations, because it runs without auth"
+        in error
+    )
     assert "hidden" not in error
 
 

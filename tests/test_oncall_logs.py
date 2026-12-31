@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import AsyncIterator
 
+import httpx2
 import pytest
 
 from ops_desk.lab.scenario import SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 from ops_desk.oncall import cli
+from ops_desk.oncall.claude import ClaudeModel
 from ops_desk.oncall.desk_client import DeskConnection, ToolOutcome
 from ops_desk.oncall.errors import InvestigationStoppedError
 from tests.helpers import log_lines, running_desk
 from tests.scripted_model import SAMPLE_SCRIPT, ScriptedModel, asks, concludes
-from tests.test_oncall_claude import FAKE_KEY
+from tests.serving import free_port
+from tests.test_oncall_claude import FAKE_KEY, client_answering
 from tests.test_oncall_cli import oncall, use_script
 
 pytestmark = pytest.mark.anyio
@@ -91,14 +95,54 @@ async def test_a_failed_call_says_how_it_failed(
     # The model could call a tool anything.
     assert "made-up" not in error
     lines = [line for line in log_lines(error) if line["logger"].startswith("ops_desk.oncall")]
-    assert [(line.get("tool"), line["outcome"], line["level"]) for line in lines] == [
+    assert [(line.get("tool"), line.get("outcome"), line["level"]) for line in lines] == [
         ("get_incident", "ok", "info"),
         ("get_host", "tool_error", "info"),
         ("(unknown)", "tool_error", "info"),
         ("list_hosts", "stopped", "warning"),
+        (None, None, "warning"),
         (None, "no_finding", "info"),
         (None, "no_storage", "info"),
     ]
+
+
+@pytest.mark.parametrize(("status", "cause"), [(400, "BadRequestError"), (529, "OverloadedError")])
+async def test_why_an_investigation_stopped_shows_by_default(
+    status: int,
+    cause: str,
+    desk_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Skip the SDK's own waits between retries.
+    monkeypatch.setattr("anthropic._base_client.INITIAL_RETRY_DELAY", 0)
+    body = {"type": "error", "error": {"type": "some_error", "message": "a reason"}}
+    http_client = client_answering(lambda _: httpx2.Response(status, json=body))
+    monkeypatch.setattr(cli, "ClaudeModel", functools.partial(ClaudeModel, http_client=http_client))
+    assert await oncall("--desk", desk_url) == 1
+    error = capsys.readouterr().err
+    assert "a reason" not in error
+    (line,) = [line for line in log_lines(error) if line["logger"].startswith("ops_desk.oncall")]
+    assert (line["level"], line["event"]) == ("warning", "investigation stopped")
+    assert line["error_type"] == cause
+    # What it was, and what caused it, by type and place alone.
+    assert line["exception"][0]["type"].endswith(".InvestigationStoppedError")
+    assert line["exception"][1]["type"].endswith(f".{cause}")
+
+
+async def test_a_model_api_that_refuses_connections_says_what_the_system_said(
+    desk_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("anthropic._base_client.INITIAL_RETRY_DELAY", 0)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{free_port()}")
+    assert await oncall("--desk", desk_url) == 1
+    lines = log_lines(capsys.readouterr().err)
+    (line,) = [line for line in lines if line["event"] == "investigation stopped"]
+    assert line["error_type"] == "APIConnectionError"
+    kinds = [error["type"] for error in line["exception"]]
+    # Not the end of it: the reason is further down.
+    assert kinds.index("anthropic.APIConnectionError") < len(kinds) - 1
+    assert "ECONNREFUSED" in str(line["exception"])
 
 
 async def test_run_without_its_cli_the_agent_writes_nothing_to_stdout(

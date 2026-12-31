@@ -128,13 +128,15 @@ uv run oncall --incident INC-1
 | `--new-login` | off | forget the login kept for this Desk, and log in again |
 | `--model` | `claude-sonnet-5-5` | the Claude model |
 | `--log-level` | `$ONCALL_LOG_LEVEL`, else `warning` | which [log lines](#logs) to write to stderr |
-| `--max-tool-calls` | `30` | the most tool calls the agent may make, at least 2; reading the Incident is the first |
+| `--max-tool-calls` | `30` | the most tool calls the agent may make, from 2 to 1000; reading the Incident is the first |
 
 When the agent has used all its tool calls, it gets one last turn to write a Finding from what it has, and the output says so. Cost is worked out from the list prices in `src/ops_desk/oncall/prices.py`. For a model that isn't listed there, it is reported as unknown. It covers the model turns that finished, so a call that failed or was interrupted part way isn't in it.
 
-The agent then reports the Investigation to the Desk, with or without a Finding, and says on stderr whether it was stored. A Desk without storage, such as a plain `uv run desk`, is not an error.
+The agent then reports the Investigation to the Desk, with or without a Finding, and says on stderr whether it was stored. If that takes more than 3 seconds it says so, and it gives up after 60. A Desk without storage is not an error, and if it is on this machine, such as a plain `uv run desk`, the agent doesn't mention it.
 
-The exit code is 0 for a Finding, 3 for a Finding that the Desk should have stored but didn't (the Finding is still printed, and the output says why), 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
+A report can be at most 4 MB. That is about 60 of the longest answers a tool gives, so the default of 30 tool calls always fits. A larger one isn't stored: the agent still prints it, says that the Desk answered 413, and exits with 3 if it has a Finding.
+
+The exit code is 0 for a Finding, 3 for a Finding that the Desk should have stored but didn't (the Finding is still printed, and the agent says why), 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
 
 ### Log in to a Desk
 
@@ -200,12 +202,40 @@ Both commands write their logs to stderr, one JSON object per line:
 ```
 
 - **The Desk** logs each request and each tool call. A tool call's `outcome` is `ok`, `caller_error` (the caller asked for something that isn't there), `crash` or `cancelled`. A refused request (401, 403, 421 or 503) has a `reason`, such as `storage not available`. Health checks that pass aren't logged. Every line names the Scenario, so don't show the Desk's logs to whoever is being tested on it.
-- **The On-call agent** prints the Finding to stdout, and nothing else ever goes there. It logs only warnings by default. To see each tool call, run `uv run oncall --log-level info 2>oncall.jsonl`. Its outcomes are `ok`, `tool_error`, `stopped` (the Desk went away or refused) and `interrupted`. When the agent can't start, it says so on stderr in plain text. So do the browser login and the line that says whether the Desk stored the Investigation. If the Desk has no storage there is no such line, only `no_storage` in the log.
-- **`trace_id`** is on a line once something sets it. Nothing does yet (#13).
+- **The On-call agent** prints its record of the Investigation to stdout, as in the [sample](#sample-output), and never a log line. It logs only warnings by default, such as why an Investigation stopped without a Finding. To see each tool call, run `uv run oncall --log-level info 2>oncall.jsonl`. Its outcomes are `ok`, `tool_error`, `stopped` (the Desk went away or refused) and `interrupted`. When the agent can't start, it says so on stderr in plain text. So do the browser login and what became of the [report to the Desk](#store-investigations).
+- **`trace_id`** is on every line about an Investigation, except about reporting it, while [tracing](#tracing) is on, the same on both sides. The Desk also has one on its lines about any other request.
 
 No log line holds a token, an API key, the database's connection string, a reported Investigation, a tool's arguments or its result. Lines are built only from parts that can't hold one (`src/ops_desk/logs.py`): our own lines have a fixed list of fields, library lines have the library's fixed text without the values, and exceptions have their type and place without their text. So a `%s` in an `event` is what it should look like, and `where` says which line of code to read. At `debug`, the libraries' routine lines show too, but never their debug lines, whatever `ANTHROPIC_LOG` says.
 
 To log a new field, add its name to `FIELDS` in that file. For an exception's text while developing, use a debugger or a test.
+
+## Tracing
+
+Both commands can send OpenTelemetry traces to any backend that takes OTLP over HTTP, such as Honeycomb. An Investigation is one trace, across both processes:
+
+```text
+invoke_agent oncall                  the Investigation, in the agent
+├─ tools/call get_incident           a tool call, as the agent sees it
+│  └─ tools/call get_incident        the same call, inside the Desk
+├─ chat claude-sonnet-5-5            a model call
+├─ tools/call get_metric_series
+│  └─ tools/call get_metric_series
+└─ chat claude-sonnet-5-5
+```
+
+Tracing is off until an endpoint is set, and then costs nothing. Set these for each command:
+
+| Variable | Meaning |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | the backend's address, for example `https://api.honeycomb.io`; `/v1/traces` is added |
+| `OTEL_EXPORTER_OTLP_HEADERS` | what the backend wants as a key, for example `x-honeycomb-team=<key>`; it's a secret |
+
+- **What a span holds:** the tool or model name, the outcome, the type of an error, and in the agent also the tokens, the cost and the Incident's id. A cost that isn't known is left out. The Desk's spans name the Scenario, so don't show them to whoever is being tested on it. The agent's never do.
+- **What it doesn't hold:** tool arguments and results, prompts, the Finding, error messages, headers and URLs. As with the logs, spans are built from a fixed list of attributes, `Attribute` in `src/ops_desk/tracing.py`. The spans that the MCP and Anthropic SDKs can make stay off, because they can hold such text.
+- **Reporting to the Desk isn't in the trace.** An Investigation ends with its Finding, and storing the record comes after. The Desk's log lines about a report have a trace ID of their own.
+- **Names** follow OpenTelemetry's [conventions for generative AI and MCP](https://github.com/open-telemetry/semantic-conventions-genai), which are still in development. What they don't cover starts with `ops_desk.`.
+- **Who can cause a span:** only a caller of a tool, so with auth on, only an allowed user. A Desk without auth that others can reach isn't traced at all, whatever is set, because strangers could run up the bill. The Desk joins the trace a caller names, but takes only the two IDs from it.
+- **If the backend is slow or down,** nothing waits for it. When a command stops, it takes at most 3 seconds to send its last spans. The Desk does so when it gets SIGTERM too, but the agent does only for a normal end, a failure or Ctrl-C. Problems with sending are in the logs.
 
 ## Deploy to Fly.io
 
@@ -296,7 +326,7 @@ These steps follow the WorkOS and Neon docs and haven't been tried yet.
    gh workflow run CI --ref main
    ```
 
-   The deploy creates the tables before the new version starts. If it can't, it stops and the old version keeps running.
+   The deploy creates the tables before the new version starts. If it can't, it stops and the old version keeps running. **Then fix the secret and run CI again soon:** Fly already has the new one, and the old Desk can pick it up the next time it wakes. It would ask clients for the new scope, and answer 503 to every report. Its tools would still work. If you can't fix it soon, turn storage off as below.
 5. When that has deployed, log in again to get the new scope, and run an Investigation. It should end with `stored on the Desk as Investigation ...`:
 
    ```bash
@@ -310,6 +340,32 @@ To change the password, reset it in Neon and repeat step 4. To turn storage off,
 gh secret delete DESK_DATABASE_URL
 fly secrets unset DESK_DATABASE_URL --app "$APP"
 ```
+
+### Turn on tracing
+
+One-time setup in [Honeycomb](https://ui.honeycomb.io), after "Turn on auth" above. These steps follow the Honeycomb docs and haven't been tried yet.
+
+1. Open the environment menu at the top left, then **Manage Environments**, and choose an environment. Under **API Keys → Ingest**, select **Create Ingest API Key**, with **Can create services/datasets** ticked. Copy the key, which is shown only once.
+2. Tell CI about it. The second line asks for the value: enter `x-honeycomb-team=<key>`.
+
+   ```bash
+   gh variable set OTEL_EXPORTER_OTLP_ENDPOINT --body https://api.honeycomb.io    # EU: https://api.eu1.honeycomb.io
+   gh secret set OTEL_EXPORTER_OTLP_HEADERS
+   gh workflow run CI --ref main
+   ```
+
+3. When that has deployed, run an Investigation with the same two settings. `read` keeps the key out of the shell's history; enter `x-honeycomb-team=<key>` again:
+
+   ```bash
+   export ANTHROPIC_API_KEY=...
+   export OTEL_EXPORTER_OTLP_ENDPOINT=https://api.honeycomb.io
+   read -rs OTEL_EXPORTER_OTLP_HEADERS && export OTEL_EXPORTER_OTLP_HEADERS
+   uv run oncall --desk https://<app name>.fly.dev/mcp --incident INC-1
+   ```
+
+4. In Honeycomb, open the newest trace in the `oncall` dataset. It should have spans from both `oncall` and `desk`. The Desk sends its spans every few seconds, so they can come a little later.
+
+To turn it off, run `gh variable delete OTEL_EXPORTER_OTLP_ENDPOINT`, then `gh workflow run CI --ref main`.
 
 ### Size and cost
 

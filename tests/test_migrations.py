@@ -30,7 +30,12 @@ def test_the_versions_are_1_2_3_without_a_gap() -> None:
 
 def test_running_it_again_does_nothing(empty_database: Database) -> None:
     assert migrate(empty_database) == packaged_migrations()
-    assert tables(empty_database) == {"schema_migrations", "investigations", "tool_calls"}
+    assert tables(empty_database) == {
+        "schema_migrations",
+        "investigations",
+        "tool_calls",
+        "remarks",
+    }
     assert migrate(empty_database) == ()
 
 

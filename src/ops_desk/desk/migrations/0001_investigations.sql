@@ -45,6 +45,8 @@ CREATE TABLE tool_calls (
     investigation_id uuid NOT NULL REFERENCES investigations (id) ON DELETE CASCADE,
     -- From 1, in the order the agent made them.
     position integer NOT NULL,
+    -- Which of the model's turns asked for it. 0 is the agent's own first call.
+    turn integer NOT NULL,
     name text NOT NULL,
     arguments jsonb NOT NULL,
     -- The exact text the model was given.
@@ -52,4 +54,13 @@ CREATE TABLE tool_calls (
     is_error boolean NOT NULL,
     seconds double precision NOT NULL,
     PRIMARY KEY (investigation_id, position)
+);
+
+-- What the model wrote beside a turn's tool calls, or before the Finding. Many turns
+-- have none. Join on turn to put each one before its tool calls.
+CREATE TABLE remarks (
+    investigation_id uuid NOT NULL REFERENCES investigations (id) ON DELETE CASCADE,
+    turn integer NOT NULL,
+    text text NOT NULL,
+    PRIMARY KEY (investigation_id, turn)
 );

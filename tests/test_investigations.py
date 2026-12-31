@@ -7,6 +7,7 @@ the contract together: the agent and the Desk can't import each other's model
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import time
@@ -44,6 +45,7 @@ from ops_desk.oncall.records import (
     Finding,
     Incident,
     Investigation,
+    Remark,
     TimeToDiagnose,
     TokenUsage,
     ToolCall,
@@ -92,7 +94,11 @@ async def investigated(
 
 
 def rows(database: Database, table: str) -> list[dict[str, Any]]:
-    order = {"tool_calls": "investigation_id, position", "investigations": "reported_at"}[table]
+    order = {
+        "tool_calls": "investigation_id, position",
+        "remarks": "investigation_id, turn",
+        "investigations": "reported_at",
+    }[table]
     with database.connect() as connection:
         cursor = connection.cursor(row_factory=dict_row)
         return cursor.execute(f"SELECT * FROM {table} ORDER BY {order}".encode()).fetchall()
@@ -103,6 +109,7 @@ def read_back(database: Database, stored_id: str) -> Investigation:
     (row,) = [row for row in rows(database, "investigations") if str(row["id"]) == stored_id]
     calls = [c for c in rows(database, "tool_calls") if str(c["investigation_id"]) == stored_id]
     assert [call["position"] for call in calls] == list(range(1, len(calls) + 1))
+    remarks = [r for r in rows(database, "remarks") if str(r["investigation_id"]) == stored_id]
     finding = None
     if row["failure"] is None:
         finding = Finding(
@@ -122,6 +129,7 @@ def read_back(database: Database, stored_id: str) -> Investigation:
         tool_calls=tuple(
             ToolCall(**{name: call[name] for name in ToolCall.model_fields}) for call in calls
         ),
+        remarks=tuple(Remark(turn=remark["turn"], text=remark["text"]) for remark in remarks),
         finding=finding,
         failure=row["failure"],
         time_to_diagnose=TimeToDiagnose(
@@ -152,6 +160,15 @@ RUNS: dict[str, tuple[Sequence[ModelTurn | Exception], str]] = {
     ),
     "tool errors and odd text": ([ODD_CALLS, concludes()], "claude-sonnet-5-5"),
     "an unknown price": (SAMPLE_SCRIPT, "claude-haiku-5-5"),
+    "remarks beside tool calls": (
+        [
+            asks(("list_hosts", {}), ("list_containers", {}), remark="First,\nthe hosts. 磁盘"),
+            asks(("get_host", {"name": "pve-3"})),
+            asks(("get_host", {"name": "pve-2"}), remark="Compare."),
+            dataclasses.replace(concludes(), remark="That settles it."),
+        ],
+        "claude-sonnet-5-5",
+    ),
     "no cost at all": ([InvestigationStoppedError("no")], "claude-sonnet-5-5"),
 }
 
@@ -166,7 +183,7 @@ async def test_the_agents_own_report_is_stored_in_full(
     response = await post(url, report_body(investigation, uuid4()), issuer.token(scope=BOTH))
     assert response.status_code == 201, response.text
     # Everything the agent knows: the Incident, each tool call in order with its
-    # arguments, result, error state and time, the model, tokens, cost, wall
+    # turn, arguments, result, error state and time, the model, tokens, cost, wall
     # time, and the Finding or the failure.
     assert read_back(database, response.json()["id"]) == investigation
 
@@ -197,7 +214,9 @@ def a_report(**changes: Any) -> dict[str, Any]:
         model="claude-sonnet-5-5",
         max_tool_calls=30,
         tool_calls=(
-            ToolCall(name="get_incident", arguments={}, result="{}", is_error=False, seconds=0.1),
+            ToolCall(
+                turn=0, name="get_incident", arguments={}, result="{}", is_error=False, seconds=0.1
+            ),
         ),
         finding=Finding(evidence=["one"], diagnosis="two", recommended_actions=[]),
         time_to_diagnose=TimeToDiagnose(
@@ -489,6 +508,16 @@ BAD_REPORTS: dict[str, Callable[[], bytes | dict[str, Any]]] = {
     "a NUL in an argument's name": lambda: with_call(arguments={"a\x00": 1}),
     "half a character": lambda: with_call(result="\ud800"),
     "too many tool calls": lambda: a_report(tool_calls=a_report()["tool_calls"] * 1001),
+    "two remarks in one turn": lambda: a_report(remarks=[{"turn": 1, "text": "a"}] * 2),
+    "remarks out of order": lambda: a_report(
+        remarks=[{"turn": 2, "text": "a"}, {"turn": 1, "text": "b"}]
+    ),
+    "a NUL in a remark": lambda: a_report(remarks=[{"turn": 1, "text": "a\x00"}]),
+    "tool calls out of order": lambda: a_report(
+        tool_calls=[a_report()["tool_calls"][0] | {"turn": turn} for turn in (2, 1)],
+        time_to_diagnose={**a_report()["time_to_diagnose"], "tool_calls": 2},
+    ),
+    "no remarks field": lambda: without("remarks"),
     "too much evidence": lambda: a_report(
         finding={"evidence": ["x"] * 201, "diagnosis": "y", "recommended_actions": []}
     ),
@@ -634,6 +663,62 @@ async def test_a_refusal_reaches_a_client_that_is_still_sending(
     else:
         token = issuer.token(scope=LAB_READ) if why == "no scope" else None
         assert (await post(url, body, token)).status_code == (403 if token else 401)
+
+
+@pytest.mark.parametrize("sends", [b"{", b""])
+async def test_a_stalled_report_does_not_hold_up_the_next(
+    sends: bytes, desk: tuple[str, FakeIssuer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(investigation_routes, "STALL_TIMEOUT_SECONDS", 0.5)
+    url, issuer = desk
+    token = issuer.token(scope=BOTH)
+    stalled = anyio.Event()
+
+    async def half_a_body() -> AsyncIterator[bytes]:
+        if sends:
+            yield sends
+        # Long enough for the Desk to be reading it.
+        await anyio.sleep(0.1)
+        stalled.set()
+        await anyio.sleep(8)
+        yield b"}"
+
+    async def stall() -> None:
+        async with httpx2.AsyncClient(timeout=20) as client:
+            headers = {"Authorization": f"Bearer {token}"}
+            address = url.replace("/mcp", "/investigations")
+            await client.post(address, content=half_a_body(), headers=headers)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(stall)
+        await stalled.wait()
+        started = time.monotonic()
+        assert (await post(url, a_report(), token)).status_code == 201
+        # Not READ_TIMEOUT_SECONDS, which is 30.
+        assert time.monotonic() - started < 5
+        tasks.cancel_scope.cancel()
+
+
+async def test_a_slow_report_that_keeps_coming_is_stored(
+    desk: tuple[str, FakeIssuer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(investigation_routes, "STALL_TIMEOUT_SECONDS", 0.6)
+    url, issuer = desk
+    body = json.dumps(a_report()).encode()
+
+    async def slowly() -> AsyncIterator[bytes]:
+        size = len(body) // 5 + 1
+        for start in range(0, len(body), size):
+            await anyio.sleep(0.2)
+            yield body[start : start + size]
+
+    async with httpx2.AsyncClient(timeout=20) as client:
+        response = await client.post(
+            url.replace("/mcp", "/investigations"),
+            content=slowly(),
+            headers={"Authorization": f"Bearer {issuer.token(scope=BOTH)}"},
+        )
+    assert response.status_code == 201
 
 
 # --- A database that isn't there ----------------------------------------------------------------

@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from ops_desk.desk.__main__ import SHUTDOWN_TIMEOUT_SECONDS
+from ops_desk.tracing import FLUSH_TIMEOUT_SECONDS
 
 PUBLIC_HOST = "desk.example"
 STARTUP_TIMEOUT_SECONDS = 20
@@ -134,4 +135,4 @@ def test_a_stuck_request_cannot_hold_up_shutdown() -> None:
 def test_the_desk_shuts_down_before_fly_kills_it() -> None:
     fly = tomllib.loads((Path(__file__).parents[1] / "fly.toml").read_text())
     assert fly["kill_signal"] == "SIGTERM"
-    assert fly["kill_timeout"] > SHUTDOWN_TIMEOUT_SECONDS
+    assert fly["kill_timeout"] > SHUTDOWN_TIMEOUT_SECONDS + FLUSH_TIMEOUT_SECONDS

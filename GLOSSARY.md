@@ -7,7 +7,7 @@ An on-call engineer for a homelab rack: an agent that investigates alerts agains
 ### The system
 
 **Desk**:
-The service that exposes the lab to agents as a set of read-only tools.
+The service that exposes the lab to agents as a set of read-only tools, and stores the Investigations reported to it.
 _Avoid_: server, backend, API
 
 **On-call agent**:

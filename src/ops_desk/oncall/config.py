@@ -9,6 +9,9 @@ DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_MAX_TOOL_CALLS = 30
 # One to read the Incident and one for the model to look into it.
 MIN_TOOL_CALLS = 2
+# The most the Desk stores for one Investigation (`investigation_report.py` there).
+# With more, the run would be paid for and then refused.
+MAX_TOOL_CALLS = 1000
 
 
 @dataclass(frozen=True)
@@ -19,5 +22,5 @@ class AgentConfig:
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS
 
     def __post_init__(self) -> None:
-        if self.max_tool_calls < MIN_TOOL_CALLS:
-            raise ValueError(f"max_tool_calls must be at least {MIN_TOOL_CALLS}")
+        if not MIN_TOOL_CALLS <= self.max_tool_calls <= MAX_TOOL_CALLS:
+            raise ValueError(f"max_tool_calls must be from {MIN_TOOL_CALLS} to {MAX_TOOL_CALLS}")

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from ops_desk import tracing
 from ops_desk.desk.database import DATABASE_VARIABLE, Database
 from ops_desk.desk.migrate import migrate
 from tests.throwaway_postgres import new_database, throwaway_server
@@ -56,6 +57,16 @@ def logging_as_it_was() -> Iterator[None]:
         if handler in handlers or not type(handler).__module__.startswith("ops_desk")
     ]
     sys.excepthook, threading.excepthook, sys.unraisablehook, warnings.showwarning = hooks
+
+
+@pytest.fixture(autouse=True)
+def no_tracing(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Keep the developer's own tracing backend out of the tests, and stop any they start."""
+    for name in [name for name in os.environ if name.startswith("OTEL_")]:
+        monkeypatch.delenv(name)
+    yield
+    with tracing.flushed_at_the_end():
+        pass
 
 
 @pytest.fixture(autouse=True)

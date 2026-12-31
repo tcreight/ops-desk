@@ -39,9 +39,13 @@ class ToolReply:
 
 @dataclass(frozen=True)
 class ModelTurn:
+    # The last text in the turn, which is the Finding if it ends the conversation.
     text: str
     usage: TokenUsage
     tool_requests: Sequence[ToolRequest] = field(default_factory=tuple[ToolRequest, ...])
+    # What else the model wrote for its reader: beside its tool calls, or before the
+    # Finding. Never its thinking.
+    remark: str = ""
     # Why the model stopped before finishing its turn, or None if it finished.
     # Nothing in a cut-short turn can be trusted to be complete.
     cut_short: str | None = None

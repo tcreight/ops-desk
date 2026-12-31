@@ -84,12 +84,17 @@ def choose_auth(
             public_url=_origin("DESK_PUBLIC_URL", public_url),
             allowed_users=_user_ids(allowed_users),
         )
-    if not _is_loopback(listen_on) or allowed_hosts:
+    if reachable_by_others(listen_on, allowed_hosts):
         raise AuthSettingsError(
             "refusing to serve other machines without auth. Set DESK_AUTH_ISSUER, "
             "DESK_PUBLIC_URL and DESK_ALLOWED_USERS, or set DESK_AUTH=off to let anyone in"
         )
     return None
+
+
+def reachable_by_others(listen_on: str, allowed_hosts: Sequence[str]) -> bool:
+    """Whether machines other than this one could reach a Desk with these settings."""
+    return not _is_loopback(listen_on) or bool(allowed_hosts)
 
 
 def _is_loopback(host: str) -> bool:

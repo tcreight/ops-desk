@@ -30,12 +30,14 @@ from pydantic import (
 REPORT_VERSION = 1
 
 # The most a report may take. The largest answer any tool gives is about 60 kB,
-# and the agent makes at most 30 calls by default.
+# and the agent makes at most 30 calls by default. The README says what happens
+# to a larger report.
 MAX_REPORT_BYTES = 4 * 1024 * 1024
 # A real report is nearly all long strings. Many tiny values cost far more memory
 # to read than they take up in the body: 4 MB of them would need most of the
 # 256 MB machine.
 MAX_REPORT_VALUES = 50_000
+# The agent's own limit is the same (`oncall/config.py`); a test compares them.
 MAX_TOOL_CALLS = 1000
 MAX_ITEMS = 200
 
@@ -80,6 +82,8 @@ _Text = Annotated[str, AfterValidator(_storable)]
 _Name = Annotated[_Text, Field(min_length=1, max_length=200)]
 _Seconds = Annotated[float, Field(ge=0, le=10_000_000, allow_inf_nan=False)]
 _Count = Annotated[int, Field(ge=0, le=10**12)]
+# Each turn but the last makes at least one call.
+_Turn = Annotated[int, Field(ge=0, le=MAX_TOOL_CALLS + 1)]
 
 
 class _Reported(BaseModel):
@@ -96,11 +100,17 @@ class ReportedIncident(_Reported):
 
 
 class ReportedToolCall(_Reported):
+    turn: _Turn
     name: _Name
     arguments: Annotated[dict[str, JsonValue], AfterValidator(_storable_json)]
     result: _Text
     is_error: bool
     seconds: _Seconds
+
+
+class ReportedRemark(_Reported):
+    turn: _Turn
+    text: Annotated[_Text, Field(min_length=1)]
 
 
 class ReportedFinding(_Reported):
@@ -134,6 +144,7 @@ class InvestigationReport(_Reported):
     model: _Name
     max_tool_calls: Annotated[int, Field(ge=1, le=1_000_000)]
     tool_calls: Annotated[list[ReportedToolCall], Field(max_length=MAX_TOOL_CALLS)]
+    remarks: Annotated[list[ReportedRemark], Field(max_length=MAX_TOOL_CALLS + 1)]
     finding: ReportedFinding | None
     failure: Annotated[_Text, Field(min_length=1)] | None
     time_to_diagnose: ReportedTime
@@ -144,4 +155,12 @@ class InvestigationReport(_Reported):
             raise ValueError("an Investigation ends in either a Finding or a failure")
         if self.time_to_diagnose.tool_calls != len(self.tool_calls):
             raise ValueError("time_to_diagnose.tool_calls is not the number of tool_calls")
+        for name, turns in (
+            ("tool_calls", [call.turn for call in self.tool_calls]),
+            ("remarks", [remark.turn for remark in self.remarks]),
+        ):
+            if turns != sorted(turns):
+                raise ValueError(f"{name} are not in the order of their turns")
+        if len({remark.turn for remark in self.remarks}) != len(self.remarks):
+            raise ValueError("a turn has more than one remark")
         return self

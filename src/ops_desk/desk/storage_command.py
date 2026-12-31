@@ -9,6 +9,7 @@ import psycopg
 
 from ops_desk.desk.auth import AuthSettings
 from ops_desk.desk.database import DATABASE_VARIABLE, DatabaseSettingsError, database_from, describe
+from ops_desk.desk.investigation_routes import why_not_storing
 from ops_desk.desk.investigation_store import InvestigationStore
 from ops_desk.desk.migrate import MigrationError, migrate
 
@@ -29,11 +30,8 @@ def open_store(environment: Mapping[str, str], scenario: str) -> InvestigationSt
 
 
 def describe_storage(store: InvestigationStore | None, auth: AuthSettings | None) -> str:
-    if store is None:
-        return f"storage: OFF. {DATABASE_VARIABLE} is not set, so no Investigation is stored."
-    if auth is None:
-        return "storage: OFF. Without auth, nobody may store an Investigation."
-    return "storage: on"
+    why_not = why_not_storing(store, has_auth=auth is not None)
+    return f"storage: OFF. {why_not}" if why_not else "storage: on"
 
 
 def run_migrations(environment: Mapping[str, str]) -> None:

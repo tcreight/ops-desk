@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -76,3 +78,45 @@ def test_only_the_steps_that_need_the_real_connection_string_have_it(
         assert secret not in step["run"]
     assert secret not in json.dumps(deploy["env"])
     assert "--env DESK_DATABASE_URL" not in json.dumps(deploy["steps"])
+
+
+@pytest.mark.parametrize("database", ["", "postgresql://desk@db.example/desk"])
+@pytest.mark.parametrize("tracing_key", ["", "x-honeycomb-team=a-key"])
+def test_the_deploy_gives_fly_whichever_of_storage_and_tracing_is_set(
+    database: str, tracing_key: str, workflow: dict[Any, Any], tmp_path: Path
+) -> None:
+    flyctl = tmp_path / "flyctl"
+    flyctl.write_text(f'#!/bin/sh\necho "$*" >> {tmp_path}/arguments\ncat >> {tmp_path}/given\n')
+    flyctl.chmod(0o755)
+    (tmp_path / "given").touch()
+    given = {"DESK_DATABASE_URL": database, "OTEL_EXPORTER_OTLP_HEADERS": tracing_key}
+    names = [step.get("name", "") for step in workflow["jobs"]["deploy"]["steps"]]
+    gives = [name for name in names if name.startswith("Give Fly")]
+    assert len(gives) == 2
+    for step in workflow["jobs"]["deploy"]["steps"]:
+        if step.get("name") in gives:
+            environment = given | {"RUNNER_TEMP": str(tmp_path), "FLY_APP": "an-app"}
+            # As GitHub runs them.
+            command = ["bash", "-e", "-c", step["run"]]
+            subprocess.run(command, env=os.environ | environment, check=True)
+    expected = [f"{name}={value}" for name, value in given.items() if value]
+    assert sorted((tmp_path / "given").read_text().splitlines()) == sorted(expected)
+    if expected:
+        arguments = (tmp_path / "arguments").read_text().splitlines()
+        # Staged, so that neither deploys by itself before the other is there.
+        assert set(arguments) == {"secrets import --stage --app an-app"}
+    # The deploy itself comes after both.
+    assert max(names.index(name) for name in gives) < names.index("Deploy")
+
+
+def test_only_the_step_that_gives_fly_the_tracing_key_has_it(workflow: dict[Any, Any]) -> None:
+    secret = "secrets.OTEL_EXPORTER_OTLP_HEADERS"
+    jobs = workflow["jobs"]
+    assert [name for name, job in jobs.items() if secret in json.dumps(job)] == ["deploy"]
+    deploy = jobs["deploy"]
+    assert secret not in json.dumps(deploy["env"])
+    (holder,) = [step for step in deploy["steps"] if secret in json.dumps(step)]
+    assert holder["name"] == "Give Fly the tracing key"
+    # Through the environment, never written into the script itself.
+    assert secret not in holder["run"]
+    assert "--env OTEL_EXPORTER_OTLP_HEADERS" not in json.dumps(deploy["steps"])

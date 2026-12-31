@@ -1,6 +1,6 @@
 # The Desk stores Investigations as the agent reports them
 
-After each Investigation the On-call agent sends its record to `POST /investigations`, and the Desk stores it in Postgres (ADR-0004, ADR-0005). The endpoint is plain HTTP, not an MCP tool, so every tool stays read-only (ADR-0002). The body comes from a client, so the Desk checks its shape strictly but can't check that it is true. It vouches for two things only, and takes neither from the body: who reported it, from the token's user id, and which Scenario it was about, from what the Desk is serving. It never tells the agent the Scenario, because the name can give the Fault away.
+After each Investigation the On-call agent sends its record to `POST /investigations`, and the Desk stores it in Postgres (ADR-0004, ADR-0005). The endpoint is plain HTTP, not an MCP tool, so every tool stays read-only (ADR-0002). The body comes from a client, so the Desk checks its shape strictly but can't check that it is true. It vouches for three things only: who reported it, from the token's user id; which Scenario it was about, from what the Desk is serving; and that the Incident is one the Desk has now, or it answers 409. It never tells the agent the Scenario, because the name can give the Fault away.
 
 ## Consequences
 
@@ -9,7 +9,7 @@ After each Investigation the On-call agent sends its record to `POST /investigat
 - **The report has a version.** The two packages can't share a model (ADR-0004), so a test sends the agent's real output to the real endpoint. A change that an agent already in use would trip over needs a new version.
 - **A report can be sent twice.** The agent gives each one an id and keeps it when it retries. The Desk stores one report per person and id.
 - **Migrations are numbered SQL files**, applied by `desk --migrate` in one transaction behind a lock, before the new version starts. The old version is still serving then, so a migration must leave it working.
-- **The model's reasoning isn't stored**, because the agent's record has none. It never asks the model API for readable thinking. Adding it means a change to the agent, a new report version and a new column.
+- **What the model wrote is stored, not what it thought.** Its remarks beside its tool calls are kept, each with the number of its turn. Its thinking blocks aren't: the agent never asks for them in readable form, and nothing we found says they may be stored and shown publicly. Newer models put their longer remarks in such blocks, so many turns will have no remark.
 
 ## Considered Options
 

@@ -116,12 +116,13 @@ async def _save(
     async with connection.cursor() as cursor:
         await cursor.executemany(
             "INSERT INTO tool_calls"
-            " (investigation_id, position, name, arguments, result, is_error, seconds)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            " (investigation_id, position, turn, name, arguments, result, is_error, seconds)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
             [
                 (
                     new[0],
                     n,
+                    call.turn,
                     call.name,
                     Jsonb(call.arguments),
                     call.result,
@@ -130,5 +131,9 @@ async def _save(
                 )
                 for n, call in enumerate(report.tool_calls, start=1)
             ],
+        )
+        await cursor.executemany(
+            "INSERT INTO remarks (investigation_id, turn, text) VALUES (%s, %s, %s)",
+            [(new[0], remark.turn, remark.text) for remark in report.remarks],
         )
     return Stored(new[0], is_new=True)

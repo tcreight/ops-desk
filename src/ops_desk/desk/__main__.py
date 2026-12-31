@@ -19,9 +19,16 @@ from urllib.parse import urlsplit
 
 import uvicorn
 
-from ops_desk import logs
+from ops_desk import logs, tracing
 from ops_desk.desk.app import create_app
-from ops_desk.desk.auth import AuthMode, AuthSettings, AuthSettingsError, choose_auth
+from ops_desk.desk.auth import (
+    AuthMode,
+    AuthSettings,
+    AuthSettingsError,
+    choose_auth,
+    reachable_by_others,
+)
+from ops_desk.desk.investigation_routes import why_not_storing
 from ops_desk.desk.storage_command import describe_storage, open_store, run_migrations
 from ops_desk.lab.scenario import BASE_SCENARIO, ScenarioError, load_scenario, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
@@ -186,6 +193,21 @@ def _describe_auth(auth: AuthSettings | None) -> str:
     return f"auth: required, from {auth.issuer}, for {len(auth.allowed_users)} allowed user(s)"
 
 
+def _configure_tracing(args: DeskArgs, scenario: str) -> None:
+    """Trace tool calls if an OTLP endpoint is set, but not for just anybody.
+
+    Every span may cost money. On a Desk that serves strangers, they could run up
+    the bill or use up a free allowance.
+    """
+    if args.auth is None and reachable_by_others(args.host, args.allowed_hosts):
+        if tracing.endpoint_from(os.environ):
+            logs.get_logger("ops_desk.desk").warning(
+                "tracing not started", reason="anyone can use this desk"
+            )
+        return
+    tracing.configure("desk", scenario=scenario)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     if args.migrate:
@@ -205,6 +227,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Up to here the command answers whoever ran it, in plain text. From here on
     # it is a service, and everything it writes is a log line.
     logs.configure("desk", args.log_level, scenario=scenario.name)
+    _configure_tracing(args, scenario.name)
     logs.get_logger("ops_desk.desk").log(
         logging.INFO if args.auth else logging.WARNING,
         "desk starting",
@@ -213,7 +236,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         auth="required" if args.auth else "off",
         # The number of users, not who they are.
         allowed_users=len(args.auth.allowed_users) if args.auth else None,
-        storage="on" if store and args.auth else "off",
+        storage="off" if why_not_storing(store, has_auth=args.auth is not None) else "on",
+        tracing="on" if tracing.is_on() else "off",
     )
     # The Simulated lab is the only backend (ADR-0001). The Desk serves the
     # Scenario it was started with, and only that one.

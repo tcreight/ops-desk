@@ -8,8 +8,9 @@ tests/test_investigations.py sends what this module builds to a real Desk.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 import httpx2
@@ -24,8 +25,12 @@ _log = get_logger(__name__)
 
 REPORT_VERSION = 1
 
-# Longer than the Desk gives its database, so that its answer arrives.
+# For one attempt. Longer than the Desk gives its database, so that its answer arrives.
 TIMEOUT_SECONDS = 40
+# For all of them. The person already has the Finding, and is waiting for the prompt.
+TOTAL_TIMEOUT_SECONDS = 60
+# A Desk that is awake answers well before this.
+SAY_SO_AFTER_SECONDS = 3
 # The waits before trying again. The Desk or its database may be starting up.
 RETRY_AFTER_SECONDS = (1.0, 4.0)
 # An answer to these may be different next time. 500 is not one: it is a bug.
@@ -36,11 +41,9 @@ _WORTH_RETRYING = (408, 429, 502, 503, 504)
 class ReportOutcome:
     """What became of the report. `message` is for whoever ran the agent."""
 
+    # "no_storage": the Desk stores nothing, which is fine. "failed": it should have.
+    status: Literal["stored", "no_storage", "failed"]
     message: str
-    # The Desk should have stored it and didn't.
-    failed: bool
-    # The Desk stores nothing, which is fine and no news to anyone.
-    no_storage: bool = False
 
 
 def report_url(desk_url: str) -> httpx2.URL:
@@ -53,18 +56,38 @@ def report_body(investigation: Investigation, report_id: UUID) -> bytes:
     return to_json({"version": REPORT_VERSION, "report_id": report_id, **record})
 
 
-def report_to_desk(investigation: Investigation, desk_url: str, login: DeskLogin) -> ReportOutcome:
-    """Send it, and say how that went. Never raises: the Finding is already out."""
-    outcome = _try_to_report(investigation, desk_url, login)
-    result = "no_storage" if outcome.no_storage else "failed" if outcome.failed else "stored"
+def report_to_desk(
+    investigation: Investigation,
+    desk_url: str,
+    login: DeskLogin,
+    on_wait: Callable[[], None] = lambda: None,
+) -> ReportOutcome:
+    """Send it, and say how that went. Never raises: the Finding is already out.
+
+    `on_wait` is called once if it takes more than a moment.
+
+    It isn't part of the Investigation's trace. That ends with the Finding, as its
+    Time to diagnose does, and storing the record isn't part of either.
+    """
+    outcome = _try_to_report(investigation, desk_url, login, on_wait)
     # At info even if it failed: the command tells the person that in plain text.
-    _log.info("investigation reported", outcome=result)
+    _log.info("investigation reported", outcome=outcome.status)
     return outcome
 
 
-def _try_to_report(investigation: Investigation, desk_url: str, login: DeskLogin) -> ReportOutcome:
+def _try_to_report(
+    investigation: Investigation, desk_url: str, login: DeskLogin, on_wait: Callable[[], None]
+) -> ReportOutcome:
+    async def within_the_limit() -> ReportOutcome:
+        # Dropped with the event loop if the answer comes sooner.
+        asyncio.get_running_loop().call_later(SAY_SO_AFTER_SECONDS, on_wait)
+        async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
+            return await _report(investigation, desk_url, login)
+
     try:
-        return asyncio.run(_report(investigation, desk_url, login))
+        return asyncio.run(within_the_limit())
+    except TimeoutError:
+        return _not_stored(f"no answer from the Desk at {desk_url} in {TOTAL_TIMEOUT_SECONDS} s")
     except KeyboardInterrupt:
         return _not_stored("interrupted before the Desk confirmed it")
     except OAuthError as error:
@@ -105,15 +128,13 @@ def _outcome(response: httpx2.Response) -> ReportOutcome:
     said = _message_in(response)
     match response.status_code:
         case 200 | 201:
-            return ReportOutcome(f"stored on the Desk as Investigation {said}", failed=False)
+            return ReportOutcome("stored", f"stored on the Desk as Investigation {said}")
         case 501:
-            return ReportOutcome(f"not stored. {said}", failed=False, no_storage=True)
+            return ReportOutcome("no_storage", f"not stored. {said}")
         case 404 | 405:
             # Some other MCP server, or a Desk from before it stored anything.
             return ReportOutcome(
-                "not stored. This Desk doesn't store Investigations.",
-                failed=False,
-                no_storage=True,
+                "no_storage", "not stored. This Desk doesn't store Investigations."
             )
         case status:
             return _not_stored(f"the Desk answered {status}: {said}")
@@ -147,4 +168,4 @@ def _about_the_login(error: OAuthError, login: DeskLogin) -> str:
 
 
 def _not_stored(reason: str) -> ReportOutcome:
-    return ReportOutcome(f"THE INVESTIGATION WAS NOT STORED: {reason}", failed=True)
+    return ReportOutcome("failed", f"THE INVESTIGATION WAS NOT STORED: {reason}")

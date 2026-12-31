@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import traceback
 import warnings
 
 import anyio
@@ -179,6 +180,41 @@ def test_an_exception_is_one_line_with_no_text_or_variables(
     assert [inner["type"] for (inner,) in group["exceptions"]] == ["builtins.ValueError"]
     assert group["frames"][-1].endswith(" in fail")
     assert (cause["type"], cause["errno"]) == ("builtins.ConnectionRefusedError", "ECONNREFUSED")
+
+
+def test_an_exception_hidden_by_from_none_is_still_named(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    logs.configure("desk", logging.INFO)
+    try:
+        try:
+            raise ConnectionRefusedError(111, SECRET)
+        except ConnectionRefusedError:
+            raise RuntimeError(SECRET) from None
+    except RuntimeError as error:
+        log.warning("signing keys not fetched", exc_info=error)
+    captured = capsys.readouterr().err
+    assert SECRET not in captured
+    (line,) = log_lines(captured)
+    assert [error["type"] for error in line["exception"]] == [
+        "builtins.RuntimeError",
+        "builtins.ConnectionRefusedError",
+    ]
+
+
+def test_a_traceback_sent_as_text_still_says_what_the_exception_was(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    logs.configure("desk", logging.INFO)
+    try:
+        raise RuntimeError(SECRET)
+    except RuntimeError:
+        library.error(traceback.format_exc())
+    captured = capsys.readouterr().err
+    assert SECRET not in captured
+    (line,) = log_lines(captured)
+    assert line["event"] == "library message"
+    assert [error["type"] for error in line["exception"]] == ["builtins.RuntimeError"]
 
 
 def test_an_exception_logged_as_the_message_still_says_what_it_was(
