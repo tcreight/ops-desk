@@ -64,6 +64,77 @@ A request to `/mcp` under any other hostname gets `421 Invalid Host header`. Tha
 
 `GET /health` answers `{"status": "ok"}` once the Desk is serving. It needs no auth and ignores the hostname.
 
+## Investigate an Incident
+
+The On-call agent is a separate MCP client of the Desk (ADR-0004). Give it a Desk and an Incident, and it calls the Desk's tools until it can write a Finding. It only diagnoses: any fix is a Recommended action for a human (ADR-0002).
+
+Start a Desk on a Scenario with an Incident, then run the agent in a second terminal:
+
+```bash
+uv run desk --scenario failing-disk
+```
+
+```bash
+export ANTHROPIC_API_KEY=...            # the agent pays for its own model calls; the Desk never sees the key
+uv run oncall --incident INC-1
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--desk` | `http://127.0.0.1:8000/mcp` | the Desk's MCP endpoint |
+| `--incident` | the Desk's only Incident | which Incident to investigate; needed when there is more than one |
+| `--model` | `claude-sonnet-5-5` | the Claude model |
+| `--max-tool-calls` | `30` | the most tool calls the agent may make, at least 2; reading the Incident is the first |
+
+When the agent has used all its tool calls, it gets one last turn to write a Finding from what it has, and the output says so. Cost is worked out from the list prices in `src/ops_desk/oncall/prices.py`. For a model that isn't listed there, it is reported as unknown. It covers the model turns that finished, so a call that failed or was interrupted part way isn't in it.
+
+The exit code is 0 for a Finding, 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
+
+### Sample output
+
+**This is a scripted run, not a live one.** The tool calls ran against a real local Desk on the `failing-disk` Scenario. The model's side (which tools to call after the first, the Finding, the token counts) was written by hand in `tests/scripted_model.py`, and the times come from a test clock. A test keeps this sample identical to what the agent prints.
+
+```text
+Incident INC-1: pve-3 disk I/O latency above 200 ms (fired 2026-12-01T01:30:00+00:00, about pve-3)
+
+# Tool calls
+
+1. get_incident(incident_id="INC-1") [0.25 s]
+2. get_metric_series(subject="pve-3", metric="disk_io_latency_ms") [0.25 s]
+3. search_logs(subject="pve-3") [0.25 s]
+4. list_containers() [0.25 s]
+5. get_metric_series(subject="pve-3", metric="disk_reallocated_sectors") [0.25 s]
+6. get_metric_series(subject="pve-2", metric="disk_io_latency_ms") [0.25 s]
+
+# Finding
+
+## Diagnosis
+
+The disk sda in pve-3 is failing. Confidence is high: latency, sector counts and kernel errors all worsen together, and only on this host. The database, cache, media and backups containers run there and are at risk.
+
+## Evidence
+
+- Disk I/O latency on pve-3 held at 5 to 7 ms until 2026-11-30T18:00Z, then climbed to 308.3 ms at 2026-12-01T03:00Z.
+- Reallocated sectors on pve-3 rose from 2 to 86 over the same hours.
+- The kernel on pve-3 has logged repeated read I/O errors on sda since 2026-11-30T19:46Z, and smartd reports 33 unreadable (pending) sectors.
+- pve-2, the same kind of host, never went above 3.4 ms.
+
+## Recommended actions
+
+1. Check that the latest backups are good and are stored somewhere other than pve-3.
+2. Move the database, cache, media and backups containers to another node.
+3. Replace sda in pve-3.
+
+# Time to diagnose
+
+Model:         claude-sonnet-5-5
+Tool calls:    6
+Input tokens:  25,309 (13,400 read from cache, 11,900 written to it)
+Output tokens: 1,170
+Cost:          $0.0428
+Wall time:     3.2 s
+```
+
 ## Deploy to Fly.io
 
 Every merge to `main` deploys the Desk once all the CI gates pass. The `deploy` job then calls `list_hosts` on the public URL, and fails if the answer is wrong.
