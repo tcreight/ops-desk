@@ -1,0 +1,9 @@
+# A failing disk on pve-3, the node that runs the database, cache, media and
+# backups containers. The Incident alerts on one symptom, the rising I/O latency.
+name: failing-disk
+seed: 5
+lab_clock: 2026-12-01T03:00:00Z
+faults:
+  - {type: failing-disk, target: pve-3}
+incidents:
+  - {id: INC-1, summary: pve-3 disk I/O latency above 200 ms, fired_at: 2026-12-01T01:30:00Z, subject: pve-3}

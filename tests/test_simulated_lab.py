@@ -81,12 +81,12 @@ def test_an_unmodeled_host_raises_a_clear_error(base_lab: SimulatedLab) -> None:
     with pytest.raises(NotModeledError) as raised:
         base_lab.get_host("pve-9")
     message = str(raised.value)
-    assert "host 'pve-9' is not modeled in Scenario 'base'" in message
+    assert "host 'pve-9' is not modeled in this Scenario" in message
     assert "gpu-1, nas-1, pve-1, pve-2, pve-3" in message
 
 
 def test_a_host_the_scenario_removed_is_not_modeled(smaller_lab: SimulatedLab) -> None:
-    with pytest.raises(NotModeledError, match="host 'gpu-1' is not modeled in Scenario 'smaller'"):
+    with pytest.raises(NotModeledError, match="host 'gpu-1' is not modeled in this Scenario"):
         smaller_lab.get_host("gpu-1")
 
 

@@ -5,8 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 
 from ops_desk.lab.errors import NotModeledError
-from ops_desk.lab.models import Container, Host, Rack
+from ops_desk.lab.history import History, generate_history
+from ops_desk.lab.models import Container, Host, Incident, Rack
 from ops_desk.lab.scenario import Scenario
+from ops_desk.lab.telemetry import LogSearchResult, MetricSeries
 
 
 class SimulatedLab:
@@ -18,6 +20,7 @@ class SimulatedLab:
 
     def __init__(self, scenario: Scenario) -> None:
         self._scenario = scenario
+        self._history = generate_history(scenario)
 
     @property
     def scenario(self) -> Scenario:
@@ -31,6 +34,10 @@ class SimulatedLab:
     def lab_clock(self) -> datetime:
         """The Scenario's fixed "now" (ADR-0003)."""
         return self._scenario.lab_clock
+
+    @property
+    def history(self) -> History:
+        return self._history
 
     def list_hosts(self) -> tuple[Host, ...]:
         # The rack and its hosts are frozen, so handing out the tuple itself
@@ -51,8 +58,43 @@ class SimulatedLab:
                 return container
         raise self._not_modeled("container", name, [c.name for c in self.rack.containers])
 
+    def get_metric_series(
+        self,
+        subject: str,
+        metric: str,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> MetricSeries:
+        return self._history.metric_series(subject, metric, start, end)
+
+    def search_logs(
+        self,
+        subject: str | None = None,
+        text: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> LogSearchResult:
+        return self._history.search_logs(subject, text, start, end)
+
+    def get_incident(self, incident_id: str | None = None) -> Incident:
+        incidents = self._scenario.incidents
+        if not incidents:
+            raise NotModeledError("this Scenario has no Incident")
+        ids = ", ".join(incident.id for incident in incidents)
+        if incident_id is None:
+            if len(incidents) == 1:
+                return incidents[0]
+            # Picking one would be a guess about which Investigation this is.
+            raise NotModeledError(f"there is more than one Incident; ask for one by id: {ids}")
+        for incident in incidents:
+            if incident.id == incident_id:
+                return incident
+        raise NotModeledError(f"no Incident has the id '{incident_id}'; Incident ids: {ids}")
+
     def _not_modeled(self, kind: str, name: str, modeled: list[str]) -> NotModeledError:
+        # Never put the Scenario's name in here. The On-call agent reads this
+        # text, and a name like `failing-disk` is the answer.
         return NotModeledError(
-            f"{kind} '{name}' is not modeled in Scenario '{self._scenario.name}'; "
+            f"{kind} '{name}' is not modeled in this Scenario; "
             f"modeled {kind}s: {', '.join(sorted(modeled))}"
         )

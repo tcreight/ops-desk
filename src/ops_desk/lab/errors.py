@@ -10,3 +10,7 @@ class NotModeledError(LookupError):
     value, so an On-call agent can never mistake a gap in the simulation for a
     fact about the Lab.
     """
+
+
+class InvalidWindowError(ValueError):
+    """Asked for a time window that starts after it ends."""

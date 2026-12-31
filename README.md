@@ -27,7 +27,18 @@ uv run desk --port 9000      # --host and --port choose where it listens
 uv run desk --scenario my-lab.yaml   # serve a chosen Scenario
 ```
 
-The Desk serves one Scenario from a Simulated lab, over MCP's streamable HTTP transport. Without `--scenario` it serves the packaged `base` Scenario, which is the fictional Base rack (`src/ops_desk/lab/base_rack.py`) unchanged. Its one tool so far is `list_hosts`, which is read-only. Point any MCP client at the URL above, for example `npx @modelcontextprotocol/inspector`.
+The Desk serves one Scenario from a Simulated lab, over MCP's streamable HTTP transport. Without `--scenario` it serves the packaged `base` Scenario, which is the fictional Base rack (`src/ops_desk/lab/base_rack.py`) unchanged. Point any MCP client at the URL above, for example `npx @modelcontextprotocol/inspector`.
+
+Every tool is read-only (ADR-0002):
+
+| Tool | What it returns |
+| --- | --- |
+| `list_hosts` | every host in the Lab |
+| `get_metric_series` | one metric of one host or container over a time window |
+| `search_logs` | log lines, filtered by host or container, time window and text |
+| `get_incident` | the Incident that started the Investigation |
+
+A time window must fall inside the Scenario's history, which is the 24 hours up to its Lab clock. An unknown host, container, metric or Incident is a tool error that says what does exist. A log search that matches nothing is an empty result.
 
 ## Scenarios
 
@@ -47,12 +58,21 @@ containers:
   remove: [llm, notebooks]       # a removed host's containers must go or move too
   change:
     media: {host: pve-4}
-faults: []                       # none is valid
+faults:                          # optional: a Scenario may have none
+  - {type: failing-disk, target: pve-3}
 incidents:
-  - {id: INC-1, summary: pve-2 memory pressure, fired_at: 2026-12-01T02:55:00Z, subject: pve-2}
+  - {id: INC-1, summary: pve-3 disk I/O latency high, fired_at: 2026-12-01T02:55:00Z, subject: pve-3}
 ```
 
 Host addresses must be in 198.51.100.0/24, and an fqdn is always `<name>.base.example`, so every Scenario stays fictional. A malformed file stops with the file name and the field at fault, for example `lab.yaml: hosts.add[0].cpu_cores: Input should be a valid integer`.
+
+When a Scenario loads, every host and container gets 24 hours of healthy metrics and logs, generated from the seed. Each Fault then adds its own symptoms. The Fault types are in `src/ops_desk/lab/fault_types/`:
+
+| Fault type | Target | Symptoms |
+| --- | --- | --- |
+| `failing-disk` | a host | rising I/O latency and reallocated and pending sectors, kernel and smartd log lines, and slow writes in the host's containers |
+
+To add one, implement `FaultType` (`interface.py`) and list it in `KNOWN_FAULT_TYPES`. No Desk tool ever shows a Fault, its type or the Scenario's name, because only the grader may know them. Keep them out of symptom text and Incident summaries too.
 
 ```bash
 uv run scenario render my-lab.yaml   # print the generated state as sorted JSON
