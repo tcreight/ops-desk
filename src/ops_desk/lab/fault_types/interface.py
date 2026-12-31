@@ -34,7 +34,7 @@ class Symptoms:
 
     # Whole series that replace the ones in `FaultSite.metrics`. Only existing
     # series may be replaced: a new metric belongs in the telemetry catalogue,
-    # where healthy hosts get it too.
+    # where every host or container it fits gets it, healthy or not.
     metrics: SeriesValues
     # Log lines to add. All must fall inside the timeline.
     logs: tuple[LogLine, ...]
