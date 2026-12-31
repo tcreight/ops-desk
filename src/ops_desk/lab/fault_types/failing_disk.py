@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import math
 import random
-from datetime import datetime, timedelta
 
+from ops_desk.lab.fault_types.decline import Decline
 from ops_desk.lab.fault_types.interface import FaultSite, Symptoms
 from ops_desk.lab.models import Rack
 from ops_desk.lab.telemetry import LogLine, SeriesKey, Timeline
@@ -33,9 +33,8 @@ class FailingDisk:
         rng = site.rng
         host = site.target
         timeline = site.timeline
-        onset = timeline.end - timedelta(hours=rng.uniform(8, 12))
-        # 0 before the onset, then rising to 1 at the Lab clock.
-        progress = [_progress(at, onset, timeline.end) for at in timeline.samples]
+        decline = Decline.draw(rng, timeline)
+        progress = decline.progress
 
         latency_key = SeriesKey(host, "disk_io_latency_ms")
         reallocated_key = SeriesKey(host, "disk_reallocated_sectors")
@@ -61,7 +60,7 @@ class FailingDisk:
         metrics = {latency_key: latency, reallocated_key: reallocated, pending_key: pending}
         logs = [
             *_smartd_lines(host, timeline, reallocated, pending),
-            *_kernel_lines(site, onset),
+            *_kernel_lines(site, decline),
         ]
 
         for container in site.rack.containers:
@@ -81,22 +80,9 @@ class FailingDisk:
                 for healthy, p in zip(site.metrics[key], progress, strict=True)
             )
             logs.extend(
-                _slow_write_lines(
-                    container_rng, container.name, container.service, onset, timeline.end
-                )
+                _slow_write_lines(container_rng, container.name, container.service, decline)
             )
         return Symptoms(metrics=metrics, logs=tuple(logs))
-
-
-def _progress(at: datetime, onset: datetime, end: datetime) -> float:
-    return max(0.0, (at - onset) / (end - onset))
-
-
-def _time_at(progress: float, onset: datetime, end: datetime) -> datetime:
-    """The inverse of `_progress`, cut to a whole second so it never passes `end`."""
-    return onset.replace(microsecond=0) + timedelta(
-        seconds=int((end - onset).total_seconds() * progress)
-    )
 
 
 def _smartd_lines(
@@ -128,7 +114,7 @@ def _smartd_lines(
     return lines
 
 
-def _kernel_lines(site: FaultSite, onset: datetime) -> list[LogLine]:
+def _kernel_lines(site: FaultSite, decline: Decline) -> list[LogLine]:
     count = int(site.rng.uniform(12, 20))
     lines: list[LogLine] = []
     for index in range(count):
@@ -137,7 +123,7 @@ def _kernel_lines(site: FaultSite, onset: datetime) -> list[LogLine]:
         sector = int(site.rng.uniform(1_000_000, 900_000_000))
         lines.append(
             LogLine(
-                at=_time_at(progress, onset, site.timeline.end),
+                at=decline.time_at(progress),
                 subject=site.target,
                 source="kernel",
                 level="error",
@@ -148,12 +134,12 @@ def _kernel_lines(site: FaultSite, onset: datetime) -> list[LogLine]:
 
 
 def _slow_write_lines(
-    rng: random.Random, container: str, service: str, onset: datetime, end: datetime
+    rng: random.Random, container: str, service: str, decline: Decline
 ) -> list[LogLine]:
     """A few slow writes from one container, all in the worse half of the decline."""
     return [
         LogLine(
-            at=_time_at(rng.uniform(0.5, 1), onset, end),
+            at=decline.time_at(rng.uniform(0.5, 1)),
             subject=container,
             source=service,
             level="warning",

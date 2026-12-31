@@ -15,7 +15,10 @@ The result is a `Scenario`: the fixed state a Simulated lab serves.
 from __future__ import annotations
 
 import ipaddress
+import re
+import unicodedata
 from collections.abc import Hashable, Sequence
+from datetime import datetime
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -237,6 +240,35 @@ def _field_path(loc: tuple[int | str, ...]) -> str:
     return path or "(top level)"
 
 
+# What may stand between two words of one name: spaces, or a single mark such as
+# a hyphen, slash or zero-width space. A line break, bracket, dash with spaces
+# around it, or sentence punctuation starts a new clause instead.
+_JOINER = r"(?:[^\S\r\n]+|[^\w\s,;!?()\[\]{}\u2014]|_)?"
+# The end of a word, or the next hump of CamelCase as in `FailingDiskFault`.
+_WORD_END = r"(?:(?![^\W\d_])|(?<=[a-z])(?=[A-Z]))"
+
+
+def _named_fault_type(text: str) -> str | None:
+    """The Fault type that `text` names in any spelling, or None.
+
+    `failing-disk`, "Failing Disks" and `FailingDisk` all name one. Symptom
+    wording doesn't: "backup failing - disk latency high" is two clauses, and
+    "failing diskless boot" has another word. This catches slips, not an author
+    set on getting past it.
+    """
+    # NFKC turns full-width letters and other compatibility forms into plain ones.
+    plain = unicodedata.normalize("NFKC", text)
+    for name in KNOWN_FAULT_TYPES:
+        words = [re.escape(word) for word in name.split("-")]
+        # Run together, no ordinary word contains the name, so it counts anywhere.
+        if re.search("".join(words), plain, re.IGNORECASE):
+            return name
+        spaced = f"(?<![^\\W\\d_])(?i:{_JOINER.join(words)}s?){_WORD_END}"
+        if re.search(spaced, plain):
+            return name
+    return None
+
+
 # --- Stage 2: applying the changes to the Base rack -------------------------
 
 
@@ -258,6 +290,8 @@ class _Builder:
         self._gpus: tuple[Gpu, ...] = BASE_RACK.gpus
         # Where each new or changed value came from, so a later check can name
         # the field that caused it.
+        self._added_host_name_paths: dict[str, str] = {}
+        self._added_container_name_paths: dict[str, str] = {}
         self._address_paths: dict[str, str] = {}
         self._container_host_paths: dict[str, str] = {}
         self._removed_host_paths: dict[str, str] = {}
@@ -267,6 +301,7 @@ class _Builder:
         self._apply_containers()
         self._check_container_hosts()
         self._check_shared_names()
+        self._check_no_text_names_a_fault_type()
         self._check_addresses()
         rack = Rack(
             hosts=tuple(self._hosts.values()),
@@ -329,6 +364,7 @@ class _Builder:
                 cpu_cores=added.cpu_cores,
                 memory_gib=added.memory_gib,
             )
+            self._added_host_name_paths[added.name] = f"{path}.name"
             self._address_paths[added.name] = f"{path}.address"
 
     def _apply_containers(self) -> None:
@@ -363,6 +399,7 @@ class _Builder:
             self._containers[added.name] = Container(
                 name=added.name, host=added.host, service=added.service
             )
+            self._added_container_name_paths[added.name] = f"{path}.name"
             self._container_host_paths[added.name] = f"{path}.host"
 
     def _check_container_hosts(self) -> None:
@@ -386,9 +423,37 @@ class _Builder:
     def _check_shared_names(self) -> None:
         # Incidents, metrics and logs name a host or container by name alone,
         # so one name must never mean both.
+        # No Base rack name is shared, so at least one of the two is an addition.
         for name in self._containers:
-            if name in self._hosts:
-                self.problems.append(f"containers: '{name}' is also the name of a host")
+            if name not in self._hosts:
+                continue
+            path = self._added_container_name_paths.get(name)
+            if path is not None:
+                self.problems.append(f"{path}: '{name}' is also the name of a host")
+            else:
+                path = self._added_host_name_paths[name]
+                self.problems.append(f"{path}: '{name}' is also the name of a container")
+
+    def _check_no_text_names_a_fault_type(self) -> None:
+        # The Desk's tools serve all of this text to the On-call agent, and only
+        # the grader may know the Fault.
+        texts: list[tuple[str, str]] = []
+        for index, host in enumerate(self._file.hosts.add):
+            texts.append((f"hosts.add[{index}].name", host.name))
+        for name, change in self._file.containers.change.items():
+            texts.append((f"containers.change.{name}.service", change.service or ""))
+        for index, container in enumerate(self._file.containers.add):
+            texts.append((f"containers.add[{index}].name", container.name))
+            texts.append((f"containers.add[{index}].service", container.service))
+        for index, incident in enumerate(self._file.incidents):
+            texts.append((f"incidents[{index}].id", incident.id))
+            texts.append((f"incidents[{index}].summary", incident.summary))
+        for path, text in texts:
+            fault_type = _named_fault_type(text)
+            if fault_type is not None:
+                self.problems.append(
+                    f"{path}: names the Fault type '{fault_type}', which gives the answer away"
+                )
 
     def _check_addresses(self) -> None:
         # Unchanged Base rack addresses are valid by construction; only new or
@@ -436,13 +501,13 @@ class _Builder:
     def _check_incidents(self) -> None:
         seen: set[str] = set()
         lab_clock = self._file.lab_clock
+        history_start: datetime | None = None
         try:
             history_start = Timeline.ending_at(lab_clock).start
         except OverflowError:
             self.problems.append(
                 f"lab_clock: {lab_clock.isoformat()} leaves no room for the history before it"
             )
-            return
         for index, incident in enumerate(self._file.incidents):
             path = f"incidents[{index}]"
             if incident.id in seen:
@@ -453,7 +518,7 @@ class _Builder:
                     f"{path}.fired_at: {incident.fired_at.isoformat()} is after the Lab clock "
                     f"({lab_clock.isoformat()}); an Incident has already fired (ADR-0003)"
                 )
-            elif incident.fired_at < history_start:
+            elif history_start is not None and incident.fired_at < history_start:
                 self.problems.append(
                     f"{path}.fired_at: {incident.fired_at.isoformat()} is before the history "
                     f"begins ({history_start.isoformat()}), so no tool could look at that moment"

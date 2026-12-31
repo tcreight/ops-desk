@@ -26,6 +26,7 @@ from ops_desk.oncall.prices import cost_usd
 from ops_desk.oncall.prompt import LIMIT_REACHED_NOTE, NOT_RUN, SYSTEM_PROMPT
 from ops_desk.oncall.records import Finding, Investigation, TokenUsage
 from ops_desk.oncall.report import render
+from tests.helpers import running_desk
 from tests.scripted_model import (
     DEFAULT_USAGE,
     NOTHING_WRONG,
@@ -34,7 +35,6 @@ from tests.scripted_model import (
     asks,
     concludes,
 )
-from tests.test_desk_mcp import running_desk
 
 pytestmark = pytest.mark.anyio
 

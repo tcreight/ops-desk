@@ -13,11 +13,11 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict
 type HostRole = Literal["proxmox-node", "nas", "gpu-box"]
 
 
-class _Frozen(BaseModel):
+class FrozenModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
-class Host(_Frozen):
+class Host(FrozenModel):
     """A physical machine in the rack."""
 
     name: str
@@ -28,7 +28,7 @@ class Host(_Frozen):
     memory_gib: int
 
 
-class Container(_Frozen):
+class Container(FrozenModel):
     """A container running on one of the rack's hosts."""
 
     name: str
@@ -36,7 +36,7 @@ class Container(_Frozen):
     service: str
 
 
-class Gpu(_Frozen):
+class Gpu(FrozenModel):
     """A GPU in one of the rack's hosts: what it is, and its limits."""
 
     # No readings here: those are history, which a Fault can change.
@@ -61,7 +61,7 @@ class GpuStatus(Gpu):
     memory_used_gib: int
 
 
-class Rack(_Frozen):
+class Rack(FrozenModel):
     """A whole rack: its hosts, the containers they run and the GPUs in them."""
 
     hosts: tuple[Host, ...]
@@ -69,14 +69,14 @@ class Rack(_Frozen):
     gpus: tuple[Gpu, ...]
 
 
-class Fault(_Frozen):
+class Fault(FrozenModel):
     """A root cause planted in a Scenario. Only the grader sees it, never a Desk tool."""
 
     type: str
     target: str
 
 
-class Incident(_Frozen):
+class Incident(FrozenModel):
     """A symptom that starts an Investigation.
 
     `subject` is the host or container the alert is about. It is None for a

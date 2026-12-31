@@ -26,8 +26,8 @@ from ops_desk.oncall.config import AgentConfig
 from ops_desk.oncall.desk_client import connect_to_desk, read_only_tools
 from ops_desk.oncall.errors import InvestigationStoppedError
 from ops_desk.oncall.model import ModelTurn, ToolReply
+from tests.helpers import running_desk
 from tests.scripted_model import NOTHING_WRONG, SAMPLE_SCRIPT, ScriptedModel
-from tests.test_desk_mcp import running_desk
 from tests.test_oncall_claude import FAKE_KEY, TOOL_USE, Api, client_answering, message, text
 
 pytestmark = pytest.mark.anyio

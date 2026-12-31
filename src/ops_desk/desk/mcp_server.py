@@ -6,19 +6,16 @@ client can see that calling it never changes the Lab.
 
 from __future__ import annotations
 
-from collections.abc import Generator
-from contextlib import contextmanager
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from ops_desk.desk.history_tools import add_history_tools
 from ops_desk.desk.strict_server import StrictMCPServer
+from ops_desk.desk.tool_errors import lab_errors_reach_the_client
 from ops_desk.lab.backend import LabBackend
-from ops_desk.lab.errors import NotModeledError
 from ops_desk.lab.models import Container, GpuStatus, Host
 
 # Shared by every Desk tool. `open_world_hint=False`: the tools see only the
@@ -29,19 +26,6 @@ READ_ONLY = ToolAnnotations(
     idempotent_hint=True,
     open_world_hint=False,
 )
-
-
-@contextmanager
-def _lookup_errors_reach_the_client() -> Generator[None]:
-    """Turn the Lab's `NotModeledError` into a `ToolError`.
-
-    The SDK sends a client the text of a `ToolError` only. Any other exception
-    counts as a crash, and the client sees just "Error executing tool <name>".
-    """
-    try:
-        yield
-    except NotModeledError as error:
-        raise ToolError(str(error)) from error
 
 
 def build_mcp_server(lab: LabBackend) -> MCPServer:
@@ -64,7 +48,7 @@ def build_mcp_server(lab: LabBackend) -> MCPServer:
 
         A name that isn't in the Lab is an error.
         """
-        with _lookup_errors_reach_the_client():
+        with lab_errors_reach_the_client():
             return lab.get_host(name)
 
     @server.tool(annotations=READ_ONLY)
@@ -82,7 +66,7 @@ def build_mcp_server(lab: LabBackend) -> MCPServer:
 
         A name that isn't in the Lab is an error.
         """
-        with _lookup_errors_reach_the_client():
+        with lab_errors_reach_the_client():
             return lab.get_container(name)
 
     @server.tool(annotations=READ_ONLY)
@@ -96,7 +80,7 @@ def build_mcp_server(lab: LabBackend) -> MCPServer:
         compare them with. A host that isn't in the Lab, or that has no GPU, is
         an error.
         """
-        with _lookup_errors_reach_the_client():
+        with lab_errors_reach_the_client():
             return list(lab.get_gpu_status(host))
 
     add_history_tools(server, lab, READ_ONLY)

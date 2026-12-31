@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 
+from ops_desk.lab.background_logs import background_logs
 from ops_desk.lab.errors import InvalidWindowError, NotModeledError
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES, FaultSite, Symptoms
 from ops_desk.lab.models import Rack
@@ -19,7 +20,6 @@ from ops_desk.lab.scenario import Scenario
 from ops_desk.lab.telemetry import (
     CONTAINER_METRICS,
     GPU_METRICS,
-    HISTORY_LENGTH,
     HOST_METRICS,
     SAMPLE_INTERVAL,
     LogLine,
@@ -31,8 +31,6 @@ from ops_desk.lab.telemetry import (
     SeriesValues,
     Timeline,
 )
-
-_HEALTH_CHECKS_PER_CONTAINER = 4
 
 
 @dataclass(frozen=True)
@@ -133,7 +131,7 @@ def generate_history(scenario: Scenario) -> History:
     specs = _specs_for(rack)
 
     metrics = dict(_healthy_metrics(scenario.seed, timeline, specs))
-    logs = list(_routine_logs(scenario.seed, timeline, rack))
+    logs = list(background_logs(rack, timeline, partial(_rng, scenario.seed)))
     for fault in scenario.faults:
         symptoms = KNOWN_FAULT_TYPES[fault.type].symptoms(
             FaultSite(
@@ -195,34 +193,6 @@ def _healthy_metrics(
                     for _ in timeline.samples
                 ),
             )
-
-
-def _routine_logs(seed: int, timeline: Timeline, rack: Rack) -> Iterator[LogLine]:
-    """Everyday lines, so a log search on a healthy host finds what a real one would."""
-    for host in rack.hosts:
-        rng = _rng(seed, "logs", host.name)
-        routine = (
-            ("smartd", f"Device: /dev/sda, periodic check done, {int(rng.uniform(29, 41))} C"),
-            ("systemd", "Finished logrotate.service - Rotate log files."),
-            ("chronyd", f"System clock offset {rng.uniform(0.1, 2):.2f} ms, no step needed"),
-            ("cron", "(root) CMD (run-parts /etc/cron.hourly)"),
-        )
-        for source, message in routine:
-            yield _routine_line(rng, timeline, host.name, source, message)
-    for container in rack.containers:
-        rng = _rng(seed, "logs", container.name)
-        for _ in range(_HEALTH_CHECKS_PER_CONTAINER):
-            message = f"health check passed in {int(rng.uniform(2, 30))} ms"
-            yield _routine_line(rng, timeline, container.name, container.service, message)
-
-
-def _routine_line(
-    rng: random.Random, timeline: Timeline, subject: str, source: str, message: str
-) -> LogLine:
-    offset = timedelta(seconds=int(rng.random() * HISTORY_LENGTH.total_seconds()))
-    return LogLine(
-        at=timeline.start + offset, subject=subject, source=source, level="info", message=message
-    )
 
 
 def _check_symptoms(

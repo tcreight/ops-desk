@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -321,12 +322,40 @@ def test_the_same_fault_twice_is_rejected(tmp_path: Path) -> None:
     assert "faults[1]: 'nas-1' already has a failing-disk Fault" in message
 
 
-def test_a_container_cannot_share_a_hosts_name(tmp_path: Path) -> None:
+HOST_DNS = (
+    "hosts:\n  add:\n    - {name: dns, role: nas, address: 198.51.100.22, "
+    "cpu_cores: 4, memory_gib: 32}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "problem"),
+    [
+        (
+            "containers:\n  add:\n    - {name: nas-1, host: nas-1, service: minio}\n",
+            "containers.add[0].name: 'nas-1' is also the name of a host",
+        ),
+        (HOST_DNS, "hosts.add[0].name: 'dns' is also the name of a container"),
+        # Both are new: one problem, not two.
+        (
+            HOST_DNS.replace("dns", "wiki")
+            + "containers:\n  add:\n    - {name: wiki, host: nas-1, service: wiki}\n",
+            "containers.add[0].name: 'wiki' is also the name of a host",
+        ),
+    ],
+    ids=["a new container", "a new host", "both new"],
+)
+def test_a_host_and_a_container_cannot_share_a_name(
+    tmp_path: Path, body: str, problem: str
+) -> None:
     # Metrics, logs and Incidents find a host or container by name alone.
-    message = error_for(
-        write(tmp_path, "containers:\n  add:\n    - {name: nas-1, host: nas-1, service: minio}\n")
-    )
-    assert "containers: 'nas-1' is also the name of a host" in message
+    path = write(tmp_path, body)
+    assert error_for(path) == f"{path}: {problem}"
+
+
+def test_a_host_can_take_the_name_of_a_removed_container(tmp_path: Path) -> None:
+    path = write(tmp_path, HOST_DNS + "containers:\n  remove: [dns]\n")
+    assert host_names(path)[-1] == "dns"
 
 
 def test_an_incident_is_loaded(tmp_path: Path) -> None:
@@ -374,6 +403,27 @@ def test_a_lab_clock_with_no_room_for_history_is_rejected(tmp_path: Path) -> Non
     assert "lab_clock: " in error_for(path)
 
 
+def test_a_lab_clock_with_no_room_for_history_hides_no_other_problem(tmp_path: Path) -> None:
+    path = tmp_path / "early.yaml"
+    path.write_text(
+        """\
+name: early
+seed: 1
+lab_clock: 0001-01-01T00:00:00Z
+incidents:
+  - {id: INC-1, summary: a, fired_at: 0001-01-01T00:00:01Z, subject: pve-9}
+  - {id: INC-1, summary: a failing disk, fired_at: 0001-01-01T00:00:00Z}
+"""
+    )
+    message = error_for(path)
+    assert "5 problems" in message
+    assert "lab_clock: 0001-01-01T00:00:00+00:00 leaves no room" in message
+    assert "incidents[0].fired_at: 0001-01-01T00:00:01+00:00 is after the Lab clock" in message
+    assert "incidents[0].subject: no host or container named 'pve-9'" in message
+    assert "incidents[1].id: duplicate Incident id 'INC-1'" in message
+    assert "incidents[1].summary: names the Fault type 'failing-disk'" in message
+
+
 def test_an_incident_on_something_not_in_the_lab_is_rejected(tmp_path: Path) -> None:
     message = error_for(
         write(
@@ -396,6 +446,87 @@ incidents:
         )
     )
     assert "incidents[1].id: duplicate Incident id 'INC-1'" in message
+
+
+def incident(**fields: str) -> str:
+    """An `incidents` block with one Incident. JSON is YAML, so any text is safe to quote."""
+    base = {"id": "INC-1", "summary": "s", "fired_at": "2026-12-01T02:00:00Z"}
+    return f"incidents: {json.dumps([base | fields])}\n"
+
+
+@pytest.mark.parametrize("field", ["id", "summary"])
+@pytest.mark.parametrize(
+    ("text", "fault_type"),
+    [
+        ("failing-disk", "failing-disk"),
+        ("pve-3 has a Failing Disk", "failing-disk"),
+        ("FAILING_DISK on pve-3", "failing-disk"),
+        ("raised by FailingDisk", "failing-disk"),
+        ("inc-failingdisk-1", "failing-disk"),
+        ("two failing  disks", "failing-disk"),
+        ("failing.disk/pve-3", "failing-disk"),
+        ("failing\u200bdisk", "failing-disk"),
+        ("is a throttled GPU the cause?", "throttled-gpu"),
+        ("ThrottledGpu", "throttled-gpu"),
+        ("FailingDiskFault", "failing-disk"),
+        ("failingdiskfault", "failing-disk"),
+        # Full-width letters, which a client may show like plain ones.
+        ("\uff46\uff41\uff49\uff4c\uff49\uff4e\uff47 disk", "failing-disk"),
+    ],
+)
+def test_an_incident_cannot_name_a_fault_type(
+    tmp_path: Path, field: str, text: str, fault_type: str
+) -> None:
+    # get_incident serves both, and the On-call agent must not be told the answer.
+    message = error_for(write(tmp_path, incident(**{field: text})))
+    assert f"incidents[0].{field}: names the Fault type '{fault_type}'" in message
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "pve-3 disk I/O latency above 200 ms",
+        "gpu-1 GPU clock below 2000 MHz",
+        "nas-1 disk has 3 reallocated sectors",
+        "nightly backup failing, disk latency high",
+        "backup failing - disk latency high",
+        "backup failing (disk latency high)",
+        "backup failing \u2014 disk full?",
+        "backup failing\u2014disk full?",
+        "jobs failing\ndisk latency high",
+        "PXE failing diskless boot",
+        "PXE FAILING DISKLESS BOOT",
+        "is the disk in pve-3 failing?",
+        "why is the media server slow?",
+    ],
+)
+def test_an_incident_can_describe_a_symptom_or_ask_a_question(tmp_path: Path, summary: str) -> None:
+    (loaded,) = load_scenario(write(tmp_path, incident(summary=summary))).incidents
+    assert loaded.summary == summary
+
+
+@pytest.mark.parametrize(
+    ("body", "path"),
+    [
+        (HOST_DNS.replace("dns", "failing-disk"), "hosts.add[0].name"),
+        (
+            "containers: {add: [{name: throttled_gpu, host: nas-1, service: x}]}\n",
+            "containers.add[0].name",
+        ),
+        (
+            "containers: {add: [{name: x, host: nas-1, service: FailingDisk}]}\n",
+            "containers.add[0].service",
+        ),
+        (
+            "containers: {change: {dns: {service: throttled-gpu}}}\n",
+            "containers.change.dns.service",
+        ),
+    ],
+)
+def test_no_name_or_service_can_name_a_fault_type(tmp_path: Path, body: str, path: str) -> None:
+    # list_hosts and list_containers serve them, so they leak like a summary does.
+    file = write(tmp_path, body)
+    assert error_for(file).startswith(f"{file}: {path}: names the Fault type")
 
 
 # --- Review round 1 ---------------------------------------------------------
