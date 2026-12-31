@@ -13,8 +13,8 @@ Every stored Investigation has a public page on the Desk, at `/replay`, that nee
 - **The tools come first.** They share a machine with 256 MB, and a database that sleeps, with pages that anybody can ask for. So the work and memory that visitors can cause is limited:
   - One page is made at a time, off the event loop, from at most 256 kB of tool calls. A result that doesn't fit has a plain-text page of its own, which shows at most 100,000 characters and says so if there was more. The longest answer of any tool is about 80 kB.
   - Up to 8 MB of pages are kept, the list for a minute and an Investigation for ten. For ten more, an old page is shown while a new one is made, or if there can't be one.
-  - The Desk knows which Investigations there are. Addresses that lead nowhere share one look at the database a second, and never wait in line with pages that do exist. At most 8 different pages may wait. More are refused at once, but never the start of the list.
-  - At most 16 large pages (over 32 kB as sent) are sent at a time. A visitor who takes nothing for 20 seconds, or isn't done after 60, is dropped (`slow_readers.py`).
+  - The Desk knows which Investigations there are, up to the newest 10,000. Older ones have no page any more and answer 404. An address it doesn't know waits for its next look at the database, at most one a second, which everybody waiting shares. So addresses that lead nowhere never take a place in line from pages that do exist. A page that the Desk hasn't heard of yet, because it is new or the Desk has just started, waits for that same look first. A read that has started is finished even if its visitor's time is up, or after an outage each one would be cut short in turn. At most 8 different pages may wait. More are refused at once, but never the start of the list.
+  - At most 16 large pages (over 32 kB as sent) are sent at a time. A visitor who takes more than 20 seconds over a piece of 16 kB, or more than 60 over the page, is dropped (`slow_readers.py`). The 20 seconds apply to the tools' answers too, and there to all of the answer at once.
 - **An Investigation that is deleted from the database** can still be seen for up to twenty minutes here, and ten more in a browser.
 
 ## What a flood can still do
@@ -25,7 +25,6 @@ There is no limit for each visitor, because the Desk sees only Fly's proxy. So s
 - **Keep others from large pages** by reading 16 of them slowly, over and over. Pages of the usual size aren't affected.
 - **Keep others from pages that aren't kept**, once there are more than 8 MB of real ones, by asking for many of those at a time. The start of the list still loads.
 - **Use up the machine with thousands of open connections.** Each takes about 25 kB, whatever it asks for, so this isn't about these pages. In a test 1,000 slow readers took the Desk from 84 MB to at most 132 MB. A limit on connections in `fly.toml` would stop it, but would also turn away callers of the tools.
-
 
 ## Considered Options
 

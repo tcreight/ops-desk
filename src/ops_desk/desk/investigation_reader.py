@@ -179,7 +179,8 @@ class InvestigationReader:
                 )
                 SELECT position, turn, name, is_error, seconds, result_bytes,
                     CASE WHEN arguments_fit AND there_is_room THEN arguments END AS arguments,
-                    CASE WHEN result_fits AND there_is_room THEN result END AS result
+                    CASE WHEN result_fits AND there_is_room THEN result END AS result,
+                    CASE WHEN is_error THEN left(result, 500) END AS error_start
                 FROM summed
                 ORDER BY position
                 """,
@@ -248,13 +249,11 @@ def _summary(row: DictRow) -> dict[str, Any]:
 
 
 def _tool_call(row: DictRow) -> StoredToolCall:
-    fields: dict[str, Any] = {**row, "is_reworded": False}
-    if row["result"] is not None or row["is_error"]:
-        # An error that is too long to be here is not the Desk's.
-        fields["result"], fields["is_reworded"] = _public_result(
-            row["name"], row["result"] or "", row["is_error"]
-        )
-    return StoredToolCall(**fields)
+    # Whose error it is shows at the start, even if the whole doesn't fit on the page.
+    shown, is_reworded = _public_result(row["name"], row.pop("error_start") or "", row["is_error"])
+    if is_reworded:
+        row["result"] = shown
+    return StoredToolCall(**row, is_reworded=is_reworded)
 
 
 # --- Errors -----------------------------------------------------------------------------
@@ -287,9 +286,14 @@ _FAILURES = tuple(
         (r"the Desk at \S+ stopped", "The Desk stopped answering."),
     )
 )
-# The model asked for something that isn't there. The first is the Desk's own answer,
-# which knows nothing about who asked, and the second is a list of its tools.
-_SHOWN_AS_IT_IS = ("Error executing tool {name}: ", "There is no tool '{name}'")
+# The model asked for something that isn't there. The first two are the Desk's own answers,
+# which know nothing about who asked, and the third is a list of its tools. A test
+# compares them with what a Desk gives.
+_SHOWN_AS_IT_IS = (
+    "Error executing tool {name}: ",
+    "{name} has no argument '",
+    "There is no tool '{name}'",
+)
 
 
 def public_failure(failure: str) -> str:

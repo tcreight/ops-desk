@@ -1,4 +1,4 @@
-"""Close the connection of a client that stops taking its answer.
+"""Close the connection of a client that is too slow to take its answer.
 
 An answer that a client doesn't take waits in this machine's memory, which is 256 MB for
 everything. uvicorn waits for such a client for ever, and an ASGI app can't end its
@@ -14,7 +14,8 @@ from typing import Any
 
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-# To take the next piece, which is at most what one `send` of an app was given.
+# To take all of a piece, which is what an app gave to one `send`. The replay pages send
+# 16 kB at a time. A tool's answer is one piece, however long it is.
 STUCK_SECONDS = 20
 # How much the operating system may hold for one connection. Linux doubles it. By default
 # it can grow to 4 MB each, which counts towards the 256 MB too.
@@ -22,7 +23,7 @@ _SYSTEM_BUFFER_BYTES = 32 * 1024
 
 
 class DropsSlowReaders(H11Protocol):
-    """uvicorn's own protocol, with a limit on how long a client may take nothing."""
+    """uvicorn's own protocol, with a limit on how long a client may take over each piece."""
 
     _drop: asyncio.TimerHandle | None = None
 

@@ -50,7 +50,8 @@ DETAIL_PATH = "/replay/{investigation_id}"
 TOOL_CALL_PATH = "/replay/{investigation_id}/tool-calls/{position}"
 _ANYTHING_ELSE = "/replay/{rest:path}"
 
-# For one page, waiting for its turn included. Neon usually wakes in under a second.
+# For waiting for a page's turn, and for each read. A read that has started is finished
+# even if its visitor's time is up. Neon usually wakes in under a second.
 PAGE_TIMEOUT_SECONDS = 9
 # How long a page is used before it is read again, here and in browsers. The list
 # changes when an Investigation is stored. An Investigation never does, unless the
@@ -72,7 +73,7 @@ _START = "list 1"
 # Pages above this size, as sent, are large. Compressed, few real ones are.
 LARGE_BYTES = 32 * 1024
 MOST_LARGE_AT_ONCE = 16
-# For a whole page. A visitor who takes nothing at all is dropped sooner.
+# For a whole page. `slow_readers.py` has the limit for each piece.
 SEND_TIMEOUT_SECONDS = 60
 PIECE_BYTES = 16 * 1024
 LAST_PAGE = MOST_LISTED // PAGE_SIZE
@@ -434,7 +435,8 @@ class _ReplayPages:
         if stale is not None and key in self._waiting:
             return stale
         try:
-            with anyio.fail_after(REFRESH_TIMEOUT_SECONDS if stale else PAGE_TIMEOUT_SECONDS):
+            limit = REFRESH_TIMEOUT_SECONDS if stale else PAGE_TIMEOUT_SECONDS
+            with anyio.fail_after(limit):
                 if not exists():
                     await self._read_index(self._reader)
                     if not exists():
@@ -443,7 +445,9 @@ class _ReplayPages:
                     async with self._turn:
                         # Somebody else may have made it while this one waited.
                         if (kept := self._kept.get(key)) is None:
-                            kept = await make(self._reader)
+                            # With a limit of its own, as in `_read_index`.
+                            with anyio.fail_after(limit, shield=True):
+                                kept = await make(self._reader)
                             self._kept.keep(key, kept)
                         return kept
         except _TooBusyError:
@@ -481,5 +485,8 @@ class _ReplayPages:
             too_soon = self._index_asked_at + INDEX_EVERY_SECONDS - time.monotonic()
             await anyio.sleep(max(0, too_soon))
             self._index_asked_at = started = time.monotonic()
-            self._index = await reader.index()
+            # With a time limit of its own. After an outage, whoever is first in line has
+            # hardly any left, and so would the next: every read would be cut short.
+            with anyio.fail_after(PAGE_TIMEOUT_SECONDS, shield=True):
+                self._index = await reader.index()
             self._index_read_at = started

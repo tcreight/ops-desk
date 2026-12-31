@@ -131,7 +131,7 @@ It stores a few Investigations in a throwaway Postgres, through a real Desk, and
 
 - **The pages only read.** They answer GET and HEAD, and Postgres refuses any write from them.
 - **They don't name the Scenario or its Fault**, only a number such as "Scenario 5". A new packaged Scenario needs one, in `src/ops_desk/desk/scenario_labels.py`. They don't say who reported an Investigation either, and show the agent's own errors only as fixed sentences.
-- **A new Investigation** is on its own page at once, and in the list within two minutes: the Desk and the browser each keep the list for one.
+- **A new Investigation** is on its own page at once, and usually in the list within two minutes: the Desk and the browser each keep the list for one. If the Desk can't read a new list, it shows the old one for up to ten minutes more. Only the newest 10,000 Investigations have a page. Older ones answer 404.
 - **Without a database** they answer 501, and 503 while it can't be reached or too many people read at once. ADR-0009 has the limits, and what a flood can still do. The tools work either way.
 
 To take an Investigation down, delete its row from `investigations` in Neon's SQL editor. It is gone from the pages within 30 minutes.

@@ -8,7 +8,7 @@
 <h3>{{ call.sentence }} <span class="took">{{ call.seconds|duration }}</span></h3>
 <p class="code"><code>{{ call.code }}</code></p>
 {% if call.is_error %}
-<p class="saw"><strong>It failed.</strong> {{ call.result|shortened(300) }}</p>
+<p class="saw"><strong>It failed.</strong>{% if call.result is not none %} {{ call.result|shortened(300) }}{% endif %}</p>
 {% elif call.summary is not none %}
 <p class="saw">{{ call.summary }}</p>
 {% endif %}

@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from html.parser import HTMLParser
+from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -27,6 +28,7 @@ import pytest
 from mcp import Client
 from mcp.client.oauth import BearerAuth, OAuthError
 from mcp.shared.exceptions import ConnectionClosedError, MCPError
+from starlette.types import Receive, Scope, Send
 
 from ops_desk import logs
 from ops_desk.desk import investigation_reader, replay_pages, replay_view, slow_readers
@@ -42,11 +44,11 @@ from ops_desk.desk.slow_readers import DropsSlowReaders
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES
 from ops_desk.lab.scenario import packaged_scenarios
 from ops_desk.oncall.claude import ClaudeModel
-from ops_desk.oncall.desk_client import DeskConnection
+from ops_desk.oncall.desk_client import DeskConnection, connect_to_desk
 from ops_desk.oncall.desk_login import DeskLogin
 from ops_desk.oncall.errors import InvestigationStoppedError
 from ops_desk.oncall.model import ToolSpec
-from tests.helpers import log_lines, running_desk_with_auth
+from tests.helpers import log_lines, running_desk, running_desk_with_auth
 from tests.replay_demo import EXAMPLES, SCRIPTED, store_all
 from tests.serving import free_port, serving
 from tests.test_desk_auth import CALLS
@@ -440,6 +442,44 @@ async def test_the_pages_know_the_errors_the_agent_really_writes() -> None:
     assert (
         investigation_reader.public_failure("anything else") == investigation_reader.OTHER_FAILURE
     )
+
+
+async def test_the_pages_know_the_errors_the_desk_really_gives(database: Database) -> None:
+    mistakes: list[tuple[str, dict[str, Any]]] = [
+        ("get_host", {"name": "pve-1", "verbose": True}),
+        ("get_host", {"name": "nowhere"}),
+        ("get_host", {}),
+        ("get_metric_series", {"subject": "pve-1", "metric": "nothing"}),
+    ]
+    calls: list[dict[str, Any]] = []
+    async with running_desk(failing_disk()) as url, connect_to_desk(url) as desk:
+        for name, arguments in [*mistakes, ("make_coffee", {})]:
+            outcome = await desk.call(name, arguments)
+            assert outcome.is_error
+            calls.append(a_call(name=name, result=outcome.text, is_error=True))
+    assert calls[0]["result"].startswith("get_host has no argument 'verbose'")
+    address = await stored(database, tool_calls=calls)
+    async with visiting(database) as client:
+        assert Html((await client.get(address)).text).results == [c["result"] for c in calls]
+
+
+async def test_an_error_that_does_not_fit_on_the_page_says_what_it_is(database: Database) -> None:
+    ours = "get_host has no argument 'verbose'; its arguments: name"
+    calls = [a_call(turn=n, result="x" * 60_000) for n in range(1, 6)]
+    calls.append(a_call(turn=6, name="get_host", result=ours, is_error=True))
+    calls.append(a_call(turn=7, name="get_host", result=" ".join(PERSONAL), is_error=True))
+    failure = "couldn't reach the model API"
+    calls.append(a_call(turn=8, name="get_host", result=failure, is_error=True))
+    address = await stored(database, tool_calls=calls, max_tool_calls=1000)
+    async with visiting(database) as client:
+        page = Html((await client.get(address)).text)
+        assert (await client.get(f"{address}/tool-calls/6")).text.endswith(ours)
+    # The Desk's own has a link to it. The agent's have a sentence and no link.
+    assert f"It failed. The result, {len(ours)} bytes , as plain text. It didn’t fit" in page.text
+    assert [n for n in (6, 7, 8) if f"{address}/tool-calls/{n}" in page.links] == [6]
+    assert page.text.count(investigation_reader.OTHER_ERROR) == 1
+    assert "It failed. The agent couldn't reach the model API." in page.text
+    assert "jane" not in page.text
 
 
 async def test_the_desks_own_error_is_shown_as_the_agent_saw_it(database: Database) -> None:
@@ -968,6 +1008,81 @@ async def test_made_up_addresses_do_not_keep_others_from_a_page(
     assert len(reads) <= 4
 
 
+@pytest.mark.parametrize("which", ["made up", "real"])
+async def test_a_read_is_finished_even_if_whoever_started_it_has_run_out_of_time(
+    which: str, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As after an outage: everybody in line has waited a while. If the first one's limit
+    # cut the read short, so would the next one's, and no page would ever come back.
+    monkeypatch.setattr(replay_pages, "PAGE_TIMEOUT_SECONDS", 1)
+    connect = Database.connect_async
+    delays: list[float] = []
+
+    async def late(self: Database) -> psycopg.AsyncConnection:
+        await anyio.sleep(delays.pop(0) if delays else 0)
+        return await connect(self)
+
+    monkeypatch.setattr(Database, "connect_async", late)
+    address = await stored(database)
+    async with visiting(database) as client:
+        if which == "real":
+            # Learning that there is such a page takes most of the time.
+            delays[:] = [0.8, 0.4]
+            assert (await client.get(address)).status_code == 200
+        else:
+            # Waiting for the next look does.
+            monkeypatch.setattr(replay_pages, "INDEX_EVERY_SECONDS", 0.8)
+            assert (await client.get(UNKNOWN)).status_code == 404
+            delays[:] = [0.4]
+            assert (await client.get(UNKNOWN)).status_code == 404
+
+
+async def test_a_database_that_hangs_gets_one_read_of_each_kind_at_a_time(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_pages, "PAGE_TIMEOUT_SECONDS", 0.4)
+    monkeypatch.setattr(replay_pages, "INDEX_EVERY_SECONDS", 0)
+    now, most = 0, 0
+
+    async def hangs(_: Database) -> psycopg.AsyncConnection:
+        nonlocal now, most
+        now += 1
+        most = max(most, now)
+        try:
+            await anyio.sleep_forever()
+        finally:
+            now -= 1
+        raise AssertionError
+
+    monkeypatch.setattr(Database, "connect_async", hangs)
+    async with visiting(database) as client:
+        statuses: list[int] = []
+
+        async def visit(path: str) -> None:
+            statuses.append((await client.get(path)).status_code)
+
+        started = time.monotonic()
+        async with anyio.create_task_group() as tasks:
+            for _ in range(20):
+                tasks.start_soon(visit, f"/replay/{uuid4()}")
+                tasks.start_soon(visit, "/replay")
+        # Nobody waits longer than their own limit and one read's.
+        assert time.monotonic() - started < 1.5
+    assert statuses == [503] * 40
+    assert (now, most) == (0, 2)
+
+
+async def test_the_desk_looks_which_there_are_at_most_once_a_second(
+    database: Database, reads: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_pages, "INDEX_EVERY_SECONDS", 0.3)
+    async with visiting(database) as client:
+        for _ in range(3):
+            assert (await client.get(f"/replay/{uuid4()}")).status_code == 404
+    assert len(reads) == 3
+    assert all(later - earlier >= 0.29 for earlier, later in pairwise(reads))
+
+
 async def test_a_new_investigation_has_its_page_at_once(database: Database) -> None:
     async with visiting(database) as client:
         assert (await client.get(UNKNOWN)).status_code == 404
@@ -1116,6 +1231,34 @@ async def test_a_reader_who_stops_is_dropped_with_what_was_waiting_for_them(
         with anyio.fail_after(5):
             await lost.wait()
         reader.close()
+
+
+async def test_a_steady_reader_is_never_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The limit is for each piece. It starts again whenever one has been taken.
+    monkeypatch.setattr(slow_readers, "STUCK_SECONDS", 1)
+    whole = 1_000_000
+
+    async def long_answer(scope: Scope, receive: Receive, send: Send) -> None:
+        length = str(whole).encode()
+        headers = [(b"content-length", length), (b"connection", b"close")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        for start in range(0, whole, 10_000):
+            more = start + 10_000 < whole
+            await send({"type": "http.response.body", "body": b"x" * 10_000, "more_body": more})
+
+    port = free_port()
+    loop = asyncio.get_running_loop()
+    got = 0
+    async with serving(long_answer, port, http=DropsSlowReaders):
+        reader = await start_reading(port, "/")
+        started = time.monotonic()
+        with anyio.fail_after(20):
+            while piece := await loop.sock_recv(reader, 10_000):
+                got += piece.count(b"x")
+                await anyio.sleep(len(piece) / 400_000)
+        reader.close()
+    assert time.monotonic() - started > 2
+    assert got == whole
 
 
 async def test_a_page_that_takes_too_long_in_all_is_cut_off(
