@@ -2,25 +2,54 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from mcp.server.transport_security import TransportSecuritySettings
 
 from ops_desk.desk.mcp_server import build_mcp_server
 from ops_desk.lab.backend import LabBackend
 
 MCP_PATH = "/mcp"
+HEALTH_PATH = "/health"
+
+# The names a local Desk answers to, on any port.
+_LOCAL_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
 
 
-def create_app(lab: LabBackend) -> FastAPI:
-    """Build the Desk over `lab`. The Desk reaches the Lab only through it (ADR-0001)."""
+def _transport_security(allowed_hosts: Sequence[str]) -> TransportSecuritySettings:
+    """Accept only requests addressed to this machine or to one of `allowed_hosts`.
+
+    This is the MCP SDK's protection against DNS rebinding: a web page that
+    points its own hostname at a Desk still sends that hostname in the Host
+    header, and is refused with a 421. The SDK can't tell which public name the
+    Desk is deployed under, so that name has to be configured.
+
+    Browser origins stay local only. MCP clients that aren't web pages send no
+    Origin header, so they are unaffected.
+    """
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[*_LOCAL_HOSTS, *allowed_hosts],
+        allowed_origins=[f"http://{host}" for host in _LOCAL_HOSTS],
+    )
+
+
+def create_app(lab: LabBackend, *, allowed_hosts: Sequence[str] = ()) -> FastAPI:
+    """Build the Desk over `lab`. The Desk reaches the Lab only through it (ADR-0001).
+
+    `allowed_hosts` are the public hostnames it is reached by, besides localhost.
+    """
     mcp_server = build_mcp_server(lab)
     # Stateless JSON: the Desk never pushes messages to a client, and every
     # call is a pure read of a frozen Lab (ADR-0003). With no session state,
     # any Desk instance can answer any request.
     mcp_app = mcp_server.streamable_http_app(
-        streamable_http_path=MCP_PATH, stateless_http=True, json_response=True
+        streamable_http_path=MCP_PATH,
+        stateless_http=True,
+        json_response=True,
+        transport_security=_transport_security(allowed_hosts),
     )
 
     @asynccontextmanager
@@ -34,7 +63,15 @@ def create_app(lab: LabBackend) -> FastAPI:
 
     # Register the Desk's own HTTP routes here, ABOVE the mount: the mount
     # below catches every path no earlier route matched.
-    #
+
+    # Outside the SDK app on purpose: neither its Host check nor the auth it
+    # gains in #10 applies, so Fly can call this on the machine's private
+    # address with no token. The Lab is loaded before the Desk starts serving,
+    # so answering at all means it is ready.
+    @app.get(HEALTH_PATH)
+    async def health() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        return {"status": "ok"}
+
     # The whole SDK app is mounted at the root, not at MCP_PATH. Mounting at
     # MCP_PATH makes `POST /mcp` answer 307 to `/mcp/`, which breaks clients
     # that don't follow a redirect on POST. Mounting the SDK app intact (rather
