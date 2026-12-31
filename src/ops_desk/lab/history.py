@@ -22,6 +22,7 @@ from ops_desk.lab.telemetry import (
     HISTORY_LENGTH,
     HOST_METRICS,
     SAMPLE_INTERVAL,
+    LogLevel,
     LogLine,
     LogSearchResult,
     MetricPoint,
@@ -133,7 +134,10 @@ def generate_history(scenario: Scenario) -> History:
     specs = _specs_for(rack)
 
     metrics = dict(_healthy_metrics(scenario.seed, timeline, specs))
-    logs = list(_routine_logs(scenario.seed, timeline, rack))
+    logs = [
+        *_routine_logs(scenario.seed, timeline, rack),
+        *_harmless_warnings(scenario.seed, timeline, rack),
+    ]
     for fault in scenario.faults:
         symptoms = KNOWN_FAULT_TYPES[fault.type].symptoms(
             FaultSite(
@@ -208,20 +212,70 @@ def _routine_logs(seed: int, timeline: Timeline, rack: Rack) -> Iterator[LogLine
             ("cron", "(root) CMD (run-parts /etc/cron.hourly)"),
         )
         for source, message in routine:
-            yield _routine_line(rng, timeline, host.name, source, message)
+            yield _line(rng, timeline, host.name, source, "info", message)
     for container in rack.containers:
         rng = _rng(seed, "logs", container.name)
         for _ in range(_HEALTH_CHECKS_PER_CONTAINER):
             message = f"health check passed in {int(rng.uniform(2, 30))} ms"
-            yield _routine_line(rng, timeline, container.name, container.service, message)
+            yield _line(rng, timeline, container.name, container.service, "info", message)
 
 
-def _routine_line(
-    rng: random.Random, timeline: Timeline, subject: str, source: str, message: str
+def _harmless_warnings(seed: int, timeline: Timeline, rack: Rack) -> Iterator[LogLine]:
+    """One warning that means nothing from every host and container, Fault or no Fault.
+
+    Without these, any warning at all would prove there is a Fault. Every
+    subject has one, so having one says nothing about the subject either. Each
+    message must be harmless on a careful reading and must not look like a
+    symptom of any Fault type, such as one about a disk, memory or a restart.
+    """
+    for host in rack.hosts:
+        rng = _rng(seed, "warnings", host.name)
+        unit = rng.choice(("node-exporter", "backup-report", "inventory"))
+        source, message = rng.choice(
+            (
+                (
+                    "chronyd",
+                    "1 of 4 time sources did not answer; still synchronized to the other 3",
+                ),
+                ("cron", "(root) no mail program installed, discarding job output"),
+                (
+                    "systemd",
+                    f"{unit}.service:{rng.randint(8, 20)}: Unknown key 'ProtectHostnames' "
+                    "in section 'Service', ignoring",
+                ),
+                (
+                    "unattended-upgrades",
+                    f"{rng.randint(2, 9)} packages held back; none is a security update",
+                ),
+            )
+        )
+        yield _line(rng, timeline, host.name, source, "warning", message)
+    for container in rack.containers:
+        rng = _rng(seed, "warnings", container.name)
+        message = rng.choice(
+            (
+                "a client connected with a deprecated protocol version; accepted",
+                "update check skipped: update checks are turned off in the settings",
+                f"running {rng.randint(2, 5)} minor releases behind the latest; "
+                "none fixes a security problem",
+                f"TLS certificate expires in {rng.randint(31, 49)} days; "
+                "it renews automatically at 30 days",
+            )
+        )
+        yield _line(rng, timeline, container.name, container.service, "warning", message)
+
+
+def _line(
+    rng: random.Random,
+    timeline: Timeline,
+    subject: str,
+    source: str,
+    level: LogLevel,
+    message: str,
 ) -> LogLine:
     offset = timedelta(seconds=int(rng.random() * HISTORY_LENGTH.total_seconds()))
     return LogLine(
-        at=timeline.start + offset, subject=subject, source=source, level="info", message=message
+        at=timeline.start + offset, subject=subject, source=source, level=level, message=message
     )
 
 

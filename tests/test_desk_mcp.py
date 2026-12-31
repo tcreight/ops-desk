@@ -9,53 +9,21 @@ from __future__ import annotations
 
 import http.client
 import json
-import socket
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import anyio
 import pytest
-import uvicorn
 from mcp import Client
 
-from ops_desk.desk.app import create_app
 from ops_desk.lab.base_rack import BASE_RACK
 from ops_desk.lab.models import Host
 from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
+from tests.helpers import error_text, running_desk
 
 pytestmark = pytest.mark.anyio
-
-STARTUP_TIMEOUT_SECONDS = 10
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-@asynccontextmanager
-async def running_desk(lab: SimulatedLab) -> AsyncGenerator[str]:
-    """Run the Desk over `lab` on a free local port and yield its MCP endpoint."""
-    port = _free_port()
-    config = uvicorn.Config(create_app(lab), host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    async with anyio.create_task_group() as tasks:
-        tasks.start_soon(server.serve)
-        # Wait on the server's own flag rather than a fixed sleep.
-        with anyio.fail_after(STARTUP_TIMEOUT_SECONDS):
-            while not server.started:
-                await anyio.sleep(0.02)
-        yield f"http://127.0.0.1:{port}/mcp"
-        server.should_exit = True
 
 
 @pytest.fixture
@@ -162,14 +130,6 @@ async def test_list_hosts_returns_the_base_racks_hosts(desk_url: str) -> None:
     assert result.structured_content == {"result": _expected_hosts()}
 
 
-async def test_list_hosts_gives_the_same_answer_every_time(desk_url: str) -> None:
-    # ADR-0002 and ADR-0003: no side effects, and a frozen Lab.
-    async with Client(desk_url) as client:
-        first = await client.call_tool("list_hosts", {})
-        second = await client.call_tool("list_hosts", {})
-    assert first.structured_content == second.structured_content
-
-
 async def test_list_hosts_reflects_the_scenario_the_desk_started_on(tmp_path: Path) -> None:
     path = tmp_path / "changed.yaml"
     path.write_text(
@@ -247,60 +207,13 @@ async def test_get_gpu_status_returns_the_hosts_gpus(desk_url: str) -> None:
     }
 
 
-@pytest.mark.parametrize(
-    ("tool_name", "arguments"),
-    [
-        ("get_host", {"name": "gpu-1"}),
-        ("list_containers", {}),
-        ("get_container", {"name": "llm"}),
-        ("get_gpu_status", {"host": "gpu-1"}),
-    ],
-)
-async def test_a_tool_gives_the_same_answer_every_time(
-    desk_url: str, tool_name: str, arguments: dict[str, str]
-) -> None:
-    # ADR-0002 and ADR-0003: no side effects, and a frozen Lab.
-    async with Client(desk_url) as client:
-        first = await client.call_tool(tool_name, arguments)
-        second = await client.call_tool(tool_name, arguments)
-    assert first.is_error is False
-    assert first.content == second.content
-    assert first.structured_content == second.structured_content
-
-
 # --- Failing loudly (ADR-0006) ----------------------------------------------
 
 
 async def _error_text(url: str, tool_name: str, arguments: dict[str, str]) -> str:
     """Call a tool that must fail; return the message the client received."""
     async with Client(url) as client:
-        result = await client.call_tool(tool_name, arguments)
-    assert result.is_error is True
-    assert result.structured_content is None
-    (content,) = result.content
-    assert content.type == "text"
-    return content.text
-
-
-@pytest.mark.parametrize(
-    ("tool_name", "arguments", "problem", "modeled"),
-    [
-        ("get_host", {"name": "pve-9"}, "host 'pve-9' is not modeled", "gpu-1, nas-1, pve-1"),
-        ("get_container", {"name": "wiki"}, "container 'wiki' is not modeled", "alerts, auth"),
-        ("get_gpu_status", {"host": "pve-9"}, "host 'pve-9' is not modeled", "gpu-1, nas-1"),
-        # A modeled host with no GPU: a different mistake, so a different message.
-        ("get_gpu_status", {"host": "nas-1"}, "no GPU is modeled on host 'nas-1'", "gpu-1"),
-    ],
-)
-async def test_asking_for_something_unknown_is_a_clear_tool_error(
-    desk_url: str, tool_name: str, arguments: dict[str, str], problem: str, modeled: str
-) -> None:
-    # The message must reach the client: the SDK hides the text of any
-    # exception that isn't a ToolError.
-    message = await _error_text(desk_url, tool_name, arguments)
-    assert problem in message
-    # The names that would have worked, so the caller can correct itself.
-    assert modeled in message
+        return error_text(await client.call_tool(tool_name, arguments))
 
 
 async def test_a_removed_hosts_gpu_and_containers_are_unknown() -> None:

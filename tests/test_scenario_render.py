@@ -14,6 +14,7 @@ import pytest
 from ops_desk.lab.render import render
 from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
+from tests.helpers import SCENARIO_FILES
 
 CHANGED = """\
 name: changed
@@ -89,12 +90,6 @@ def test_render_is_diffable(changed: Path) -> None:
     assert text.endswith("}\n")
     assert '  "containers": [\n' in text
     assert text == json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n"
-
-
-SCENARIO_FILES = sorted(
-    (entry for entry in SCENARIOS.iterdir() if entry.name.endswith(".yaml")),
-    key=lambda entry: entry.name,
-)
 
 
 def test_at_least_the_base_scenario_is_packaged() -> None:

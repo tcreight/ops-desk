@@ -15,7 +15,10 @@ The result is a `Scenario`: the fixed state a Simulated lab serves.
 from __future__ import annotations
 
 import ipaddress
+import re
+import unicodedata
 from collections.abc import Hashable, Sequence
+from datetime import datetime
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -237,6 +240,27 @@ def _field_path(loc: tuple[int | str, ...]) -> str:
     return path or "(top level)"
 
 
+def _named_fault_type(text: str) -> str | None:
+    """The Fault type that `text` names in any spelling, or None.
+
+    Case and separators don't count, so `failing-disk`, "Failing Disk" and
+    `FailingDisk` are all the same name. Punctuation followed by a space ends a
+    clause rather than separating a name, so "backup failing, disk latency
+    high" is still a symptom.
+    """
+    # NFKC turns lookalikes such as full-width letters into the plain ones.
+    clauses = re.split(r"[,;:.!?]\s", unicodedata.normalize("NFKC", text))
+    squashed = [_letters_and_digits(clause) for clause in clauses]
+    for name in KNOWN_FAULT_TYPES:
+        if any(_letters_and_digits(name) in clause for clause in squashed):
+            return name
+    return None
+
+
+def _letters_and_digits(text: str) -> str:
+    return "".join(character for character in text.casefold() if character.isalnum())
+
+
 # --- Stage 2: applying the changes to the Base rack -------------------------
 
 
@@ -258,6 +282,8 @@ class _Builder:
         self._gpus: tuple[Gpu, ...] = BASE_RACK.gpus
         # Where each new or changed value came from, so a later check can name
         # the field that caused it.
+        self._added_host_name_paths: dict[str, str] = {}
+        self._added_container_name_paths: dict[str, str] = {}
         self._address_paths: dict[str, str] = {}
         self._container_host_paths: dict[str, str] = {}
         self._removed_host_paths: dict[str, str] = {}
@@ -329,6 +355,7 @@ class _Builder:
                 cpu_cores=added.cpu_cores,
                 memory_gib=added.memory_gib,
             )
+            self._added_host_name_paths[added.name] = f"{path}.name"
             self._address_paths[added.name] = f"{path}.address"
 
     def _apply_containers(self) -> None:
@@ -363,6 +390,7 @@ class _Builder:
             self._containers[added.name] = Container(
                 name=added.name, host=added.host, service=added.service
             )
+            self._added_container_name_paths[added.name] = f"{path}.name"
             self._container_host_paths[added.name] = f"{path}.host"
 
     def _check_container_hosts(self) -> None:
@@ -386,9 +414,16 @@ class _Builder:
     def _check_shared_names(self) -> None:
         # Incidents, metrics and logs name a host or container by name alone,
         # so one name must never mean both.
+        # No Base rack name is shared, so at least one of the two is an addition.
         for name in self._containers:
-            if name in self._hosts:
-                self.problems.append(f"containers: '{name}' is also the name of a host")
+            if name not in self._hosts:
+                continue
+            path = self._added_container_name_paths.get(name)
+            if path is not None:
+                self.problems.append(f"{path}: '{name}' is also the name of a host")
+            else:
+                path = self._added_host_name_paths[name]
+                self.problems.append(f"{path}: '{name}' is also the name of a container")
 
     def _check_addresses(self) -> None:
         # Unchanged Base rack addresses are valid by construction; only new or
@@ -436,13 +471,13 @@ class _Builder:
     def _check_incidents(self) -> None:
         seen: set[str] = set()
         lab_clock = self._file.lab_clock
+        history_start: datetime | None = None
         try:
             history_start = Timeline.ending_at(lab_clock).start
         except OverflowError:
             self.problems.append(
                 f"lab_clock: {lab_clock.isoformat()} leaves no room for the history before it"
             )
-            return
         for index, incident in enumerate(self._file.incidents):
             path = f"incidents[{index}]"
             if incident.id in seen:
@@ -453,11 +488,20 @@ class _Builder:
                     f"{path}.fired_at: {incident.fired_at.isoformat()} is after the Lab clock "
                     f"({lab_clock.isoformat()}); an Incident has already fired (ADR-0003)"
                 )
-            elif incident.fired_at < history_start:
+            elif history_start is not None and incident.fired_at < history_start:
                 self.problems.append(
                     f"{path}.fired_at: {incident.fired_at.isoformat()} is before the history "
                     f"begins ({history_start.isoformat()}), so no tool could look at that moment"
                 )
+            # get_incident serves both of these to the On-call agent, and only
+            # the grader may know the Fault.
+            for field, text in (("id", incident.id), ("summary", incident.summary)):
+                named = _named_fault_type(text)
+                if named is not None:
+                    self.problems.append(
+                        f"{path}.{field}: names the Fault type '{named}', which gives the "
+                        "answer away; describe the symptom instead"
+                    )
             subject = incident.subject
             if (
                 subject is not None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ import pytest
 from ops_desk.lab import history as history_module
 from ops_desk.lab.errors import InvalidWindowError, NotModeledError
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES, FaultSite, FaultType, Symptoms
+from ops_desk.lab.fault_types.decline import Decline
 from ops_desk.lab.fault_types.failing_disk import FailingDisk
 from ops_desk.lab.fault_types.throttled_gpu import ThrottledGpu
 from ops_desk.lab.models import Rack
@@ -25,14 +27,12 @@ from ops_desk.lab.telemetry import (
     SAMPLE_INTERVAL,
     LogLine,
     SeriesKey,
+    Timeline,
 )
+from tests.helpers import SCENARIO_FILES
 
 LAB_CLOCK = datetime(2026, 12, 1, 3, tzinfo=UTC)
 HISTORY_START = LAB_CLOCK - timedelta(hours=24)
-SCENARIO_FILES = sorted(
-    (entry for entry in SCENARIOS.iterdir() if entry.name.endswith(".yaml")),
-    key=lambda entry: entry.name,
-)
 
 
 def lab_from(tmp_path: Path, body: str, *, seed: int = 5) -> SimulatedLab:
@@ -183,6 +183,21 @@ def test_the_driver_log_reports_what_the_metrics_show(tmp_path: Path, seed: int)
             assert point.value == float(reported)
 
 
+@pytest.mark.parametrize("seed", range(20))
+def test_the_driver_logs_only_a_clock_no_healthy_gpu_has(tmp_path: Path, seed: int) -> None:
+    # A healthy clock can be as low as 2455 MHz. A warning about a clock near
+    # that would contradict the metrics, where nothing looks wrong yet.
+    lab = lab_from(tmp_path, THROTTLED, seed=seed)
+    lines = lab.search_logs("gpu-1", "clock held at").lines
+    reported = [int(line.message.split("clock held at ")[1].split()[0]) for line in lines]
+    assert max(reported) < 2455 - 100
+    # Once it starts it reports every hour, up to the Lab clock.
+    assert len(lines) >= 4
+    assert [line.at for line in lines] == [
+        LAB_CLOCK - timedelta(hours=hours) for hours in reversed(range(len(lines)))
+    ]
+
+
 def test_a_throttled_gpu_changes_only_its_own_symptoms(tmp_path: Path) -> None:
     sick, well = lab_from(tmp_path, THROTTLED), lab_from(tmp_path, "")
     before, after = well.history.metrics, sick.history.metrics
@@ -289,7 +304,15 @@ def test_the_false_alarm_is_a_real_symptom_of_nothing() -> None:
     # Harmless: the count never moved, and nothing else about the disk is off.
     assert set(values(lab, "nas-1", "disk_pending_sectors")) == {0}
     assert max(values(lab, "nas-1", "disk_io_latency_ms")) <= 7
-    assert {line.level for line in lab.search_logs().lines} == {"info"}
+    assert_only_harmless_warnings(lab)
+    # The alert fires in the second the day's only disk check ran.
+    assert lab.search_logs("nas-1", "smartd").lines == checks
+    # The alert picks out nas-1 for a reason: no other disk comes close.
+    others = [host.name for host in lab.rack.hosts if host.name != "nas-1"]
+    assert max(lab.history.latest(host, "disk_reallocated_sectors") for host in others) <= 1
+    # A harmless warning close by, so "a warning near the alert" proves nothing.
+    before = incident.fired_at - timedelta(minutes=10)
+    assert lab.search_logs("nas-1", "warning", before, incident.fired_at).lines
 
 
 # --- Healthy hosts and containers -------------------------------------------
@@ -326,11 +349,78 @@ def test_a_gpu_metric_of_a_host_without_a_gpu_is_an_error(tmp_path: Path) -> Non
             lab.get_metric_series(host, "gpu_clock_mhz")
 
 
-def test_a_healthy_lab_logs_only_routine_lines(healthy: SimulatedLab) -> None:
-    lines = healthy.search_logs().lines
-    assert {line.level for line in lines} == {"info"}
-    names = {item.name for item in (*healthy.rack.hosts, *healthy.rack.containers)}
-    assert {line.subject for line in lines} == names
+# Every warning a healthy host or container may log, spelled out here so that a
+# new or reworded one has to be judged harmless again. (source, message)
+HARMLESS_HOST_WARNINGS = (
+    ("chronyd", r"1 of 4 time sources did not answer; still synchronized to the other 3"),
+    ("cron", r"\(root\) no mail program installed, discarding job output"),
+    ("systemd", r"\S+\.service:\d+: Unknown key 'ProtectHostnames' in section 'Service', ignoring"),
+    ("unattended-upgrades", r"[2-9] packages held back; none is a security update"),
+)
+HARMLESS_CONTAINER_WARNINGS = (
+    r"a client connected with a deprecated protocol version; accepted",
+    r"update check skipped: update checks are turned off in the settings",
+    r"running [2-5] minor releases behind the latest; none fixes a security problem",
+    r"TLS certificate expires in (3[1-9]|4\d) days; it renews automatically at 30 days",
+)
+# What the Fault types leave behind, including the planned OOM-looping
+# container and filling NAS volume.
+SYMPTOM_WORDS = re.compile(
+    r"disk|sector|smart|i/o|read|writ|fsync|slow|latency|gpu|clock|temperature|throttl|hot|"
+    r"memory|oom|kill|exit|crash|restart|start|loop|volume|space|full|quota|capacity|storage",
+    re.IGNORECASE,
+)
+
+
+def assert_only_harmless_warnings(lab: SimulatedLab) -> None:
+    """Every line is routine, except one harmless warning from each host and container."""
+    unusual = [line for line in lab.history.logs if line.level != "info"]
+    assert {line.level for line in unusual} == {"warning"}
+    names = [item.name for item in (*lab.rack.hosts, *lab.rack.containers)]
+    assert sorted(line.subject for line in unusual) == sorted(names)
+    services = {container.name: container.service for container in lab.rack.containers}
+    for line in unusual:
+        if line.subject in services:
+            assert line.source == services[line.subject]
+            allowed = HARMLESS_CONTAINER_WARNINGS
+        else:
+            allowed = tuple(
+                text for source, text in HARMLESS_HOST_WARNINGS if source == line.source
+            )
+        assert any(re.fullmatch(text, line.message) for text in allowed), line
+        assert not SYMPTOM_WORDS.search(f"{line.source}: {line.message}"), line
+
+
+@pytest.mark.parametrize("seed", range(50))
+def test_a_healthy_lab_logs_routine_lines_and_a_few_harmless_warnings(
+    tmp_path: Path, seed: int
+) -> None:
+    lab = lab_from(tmp_path, "", seed=seed)
+    assert_only_harmless_warnings(lab)
+    names = {item.name for item in (*lab.rack.hosts, *lab.rack.containers)}
+    routine = {line.subject for line in lab.history.logs if line.level == "info"}
+    assert routine == names
+
+
+def test_every_harmless_warning_is_used(tmp_path: Path) -> None:
+    seen = {
+        (line.source, line.message)
+        for seed in range(50)
+        for line in lab_from(tmp_path, "", seed=seed).search_logs(text="warning").lines
+    }
+    for source, text in HARMLESS_HOST_WARNINGS:
+        assert any(s == source and re.fullmatch(text, message) for s, message in seen), text
+    for text in HARMLESS_CONTAINER_WARNINGS:
+        assert any(re.fullmatch(text, message) for _source, message in seen), text
+
+
+@pytest.mark.parametrize("scenario", SCENARIO_FILES, ids=lambda entry: entry.name)
+def test_the_harmless_warnings_are_the_same_with_and_without_a_fault(scenario: Traversable) -> None:
+    # So a warning, or its absence, says nothing about whether there is a Fault.
+    loaded = load_scenario(scenario)
+    healthy = SimulatedLab(loaded.model_copy(update={"faults": ()}))
+    assert_only_harmless_warnings(healthy)
+    assert set(healthy.history.logs) <= set(SimulatedLab(loaded).history.logs)
 
 
 def test_adding_a_host_leaves_every_other_series_unchanged(tmp_path: Path) -> None:
@@ -474,6 +564,24 @@ def test_two_incidents_need_an_id() -> None:
     with pytest.raises(NotModeledError, match="more than one Incident; .* INC-1, INC-2"):
         lab.get_incident()
     assert lab.get_incident("INC-2").subject is None
+
+
+# --- What the Fault types share ---------------------------------------------
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_decline_starts_with_the_first_draw_and_ends_at_the_lab_clock(seed: int) -> None:
+    timeline = Timeline.ending_at(LAB_CLOCK)
+    decline = Decline.draw(random.Random(seed), timeline)
+    # The first draw: drawing the onset later would change every Fault's symptoms.
+    expected = LAB_CLOCK - timedelta(hours=random.Random(seed).uniform(8, 12))
+    assert decline.onset == expected
+    assert list(decline.progress) == sorted(decline.progress)
+    assert (decline.progress[0], decline.progress[-1]) == (0, 1)
+    for at, progress in zip(timeline.samples, decline.progress, strict=True):
+        assert (progress > 0) == (at > decline.onset)
+    assert timedelta(0) <= LAB_CLOCK - decline.time_at(1) < timedelta(seconds=2)
+    assert abs(decline.time_at(0) - decline.onset) < timedelta(seconds=1)
 
 
 # --- The Fault type interface -----------------------------------------------

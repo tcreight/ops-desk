@@ -3,22 +3,25 @@
 Symptoms start 8 to 12 hours before the Lab clock, in two stages. First the
 temperature climbs to the GPU's limit at full speed. Then the GPU lowers its
 clock to stay at that limit. The same work now takes longer, so utilization
-rises, and the driver logs each clock it holds.
+rises, and the driver logs the clock it holds once that is clearly too low.
 """
 
 from __future__ import annotations
 
-from datetime import timedelta
-
+from ops_desk.lab.fault_types.decline import Decline
 from ops_desk.lab.fault_types.interface import FaultSite, Symptoms
 from ops_desk.lab.models import Gpu, Rack
-from ops_desk.lab.telemetry import LogLine, SeriesKey, Timeline
+from ops_desk.lab.telemetry import GPU_METRICS, LogLine, SeriesKey, Timeline
 
 # How far through the decline the GPU reaches its limit and starts to slow down.
 _LIMIT_REACHED = 0.4
 # The driver reports on every 2nd metric sample: every hour.
 _DRIVER_EVERY = 2
 _BUSY_PERCENT = 97
+# The driver stays quiet until the clock is 5% below the slowest healthy one.
+# A warning about a clock a healthy GPU can have would contradict the metrics.
+_HEALTHY_CLOCK = GPU_METRICS["gpu_clock_mhz"]
+_REPORTED_BELOW_MHZ = 0.95 * (_HEALTHY_CLOCK.low - _HEALTHY_CLOCK.jitter)
 
 
 class ThrottledGpu:
@@ -35,9 +38,7 @@ class ThrottledGpu:
         rng = site.rng
         timeline = site.timeline
         gpu = next(gpu for gpu in site.rack.gpus if gpu.host == site.target)
-        onset = timeline.end - timedelta(hours=rng.uniform(8, 12))
-        # 0 before the onset, then rising to 1 at the Lab clock.
-        progress = [max(0.0, (at - onset) / (timeline.end - onset)) for at in timeline.samples]
+        progress = Decline.draw(rng, timeline).progress
         heating = [min(1.0, p / _LIMIT_REACHED) for p in progress]
         slowing = [max(0.0, (p - _LIMIT_REACHED) / (1 - _LIMIT_REACHED)) for p in progress]
 
@@ -64,14 +65,13 @@ class ThrottledGpu:
                 clock_key: clock,
                 utilization_key: utilization,
             },
-            logs=_driver_lines(gpu, timeline, slowing, temperature, clock),
+            logs=_driver_lines(gpu, timeline, temperature, clock),
         )
 
 
 def _driver_lines(
     gpu: Gpu,
     timeline: Timeline,
-    slowing: list[float],
     temperature: tuple[float, ...],
     clock: tuple[float, ...],
 ) -> tuple[LogLine, ...]:
@@ -89,5 +89,5 @@ def _driver_lines(
             ),
         )
         for index in range(0, len(timeline.samples), _DRIVER_EVERY)
-        if slowing[index] > 0
+        if clock[index] < _REPORTED_BELOW_MHZ
     )
