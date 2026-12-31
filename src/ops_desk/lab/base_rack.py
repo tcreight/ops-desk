@@ -4,14 +4,15 @@ This is the only place the Base rack is defined. Everything in it is fictional
 (ADR-0001). Hostnames use the reserved `.example` TLD (RFC 2606), and addresses
 come from TEST-NET-2, 198.51.100.0/24 (RFC 5737), which is never routed.
 
-The containers are declared here for later tickets. No Desk tool reads them yet.
+The GPU's model name is made up too, and its readings are those of a healthy GPU
+under a moderate load.
 """
 
 from __future__ import annotations
 
 import ipaddress
 
-from ops_desk.lab.models import Container, Host, HostRole, Rack
+from ops_desk.lab.models import Container, Gpu, Host, HostRole, Rack
 
 _DOMAIN = "base.example"
 
@@ -63,5 +64,19 @@ BASE_RACK = Rack(
         _container("backups", "pve-3", "restic-server"),
         _container("llm", "gpu-1", "ollama"),
         _container("notebooks", "gpu-1", "jupyterlab"),
+    ),
+    gpus=(
+        Gpu(
+            host="gpu-1",
+            index=0,
+            model="Example Compute 48",
+            memory_gib=48,
+            max_clock_mhz=2600,
+            throttle_temperature_c=90,
+            temperature_c=64,
+            clock_mhz=2550,
+            utilization_percent=55,
+            memory_used_gib=21,
+        ),
     ),
 )

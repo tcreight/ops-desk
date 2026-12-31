@@ -32,7 +32,7 @@ from pydantic import (
 )
 
 from ops_desk.lab.base_rack import ADDRESS_RANGE, BASE_RACK, fqdn_for
-from ops_desk.lab.models import Container, Fault, Host, HostRole, Incident, Rack
+from ops_desk.lab.models import Container, Fault, Gpu, Host, HostRole, Incident, Rack
 
 # The packaged Scenarios ship inside the package, so an installed Desk (and its
 # Docker image) finds them without a separate copy step.
@@ -252,6 +252,7 @@ class _Builder:
         # additions appended in file order.
         self._hosts: dict[str, Host] = {host.name: host for host in BASE_RACK.hosts}
         self._containers: dict[str, Container] = {c.name: c for c in BASE_RACK.containers}
+        self._gpus: tuple[Gpu, ...] = BASE_RACK.gpus
         # Where each new or changed value came from, so a later check can name
         # the field that caused it.
         self._address_paths: dict[str, str] = {}
@@ -270,7 +271,9 @@ class _Builder:
             seed=self._file.seed,
             lab_clock=self._file.lab_clock,
             rack=Rack(
-                hosts=tuple(self._hosts.values()), containers=tuple(self._containers.values())
+                hosts=tuple(self._hosts.values()),
+                containers=tuple(self._containers.values()),
+                gpus=self._gpus,
             ),
             faults=self._file.faults,
             incidents=self._file.incidents,
@@ -289,6 +292,10 @@ class _Builder:
                 self.problems.append(f"{path}: no host named '{name}' in the Base rack")
             else:
                 self._removed_host_paths[name] = path
+                # A GPU is part of its machine, so it goes too. Dropping it here,
+                # not in a later check, means a new host that reuses the name
+                # doesn't inherit it.
+                self._gpus = tuple(gpu for gpu in self._gpus if gpu.host != name)
 
         for name, change in changes.change.items():
             path = f"hosts.change.{name}"

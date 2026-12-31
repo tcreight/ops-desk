@@ -27,7 +27,19 @@ uv run desk --port 9000      # --host and --port choose where it listens
 uv run desk --scenario my-lab.yaml   # serve a chosen Scenario
 ```
 
-The Desk serves one Scenario from a Simulated lab, over MCP's streamable HTTP transport. Without `--scenario` it serves the packaged `base` Scenario, which is the fictional Base rack (`src/ops_desk/lab/base_rack.py`) unchanged. Its one tool so far is `list_hosts`, which is read-only. Point any MCP client at the URL above, for example `npx @modelcontextprotocol/inspector`.
+The Desk serves one Scenario from a Simulated lab, over MCP's streamable HTTP transport. Without `--scenario` it serves the packaged `base` Scenario, which is the fictional Base rack (`src/ops_desk/lab/base_rack.py`) unchanged. Point any MCP client at the URL above, for example `npx @modelcontextprotocol/inspector`.
+
+Every tool is read-only (ADR-0002):
+
+| Tool | Argument | Returns |
+|---|---|---|
+| `list_hosts` | none | every host in the Lab |
+| `get_host` | `name` | one host |
+| `list_containers` | none | every container and the host it runs on |
+| `get_container` | `name` | one container |
+| `get_gpu_status` | `host` | every GPU in that host: its readings and its limits |
+
+Asking for a host or container the Scenario doesn't model, or for the GPUs of a host that has none, is a tool error that lists the names that would work. It is never an empty result.
 
 ## Scenarios
 
@@ -44,7 +56,7 @@ hosts:
   change:
     pve-2: {memory_gib: 64}
 containers:
-  remove: [llm, notebooks]       # a removed host's containers must go or move too
+  remove: [llm, notebooks]       # a removed host's containers must go or move too; its GPUs go with it
   change:
     media: {host: pve-4}
 faults: []                       # none is valid

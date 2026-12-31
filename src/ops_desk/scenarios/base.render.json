@@ -77,6 +77,20 @@
     }
   ],
   "faults": [],
+  "gpus": [
+    {
+      "clock_mhz": 2550,
+      "host": "gpu-1",
+      "index": 0,
+      "max_clock_mhz": 2600,
+      "memory_gib": 48,
+      "memory_used_gib": 21,
+      "model": "Example Compute 48",
+      "temperature_c": 64,
+      "throttle_temperature_c": 90,
+      "utilization_percent": 55
+    }
+  ],
   "hosts": [
     {
       "address": "198.51.100.11",

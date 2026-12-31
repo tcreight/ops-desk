@@ -26,6 +26,20 @@ def test_every_container_runs_on_a_host_in_the_rack() -> None:
     assert {container.host for container in BASE_RACK.containers} <= host_names
 
 
+def test_the_gpu_box_is_the_only_host_with_a_gpu() -> None:
+    gpu_boxes = [host.name for host in BASE_RACK.hosts if host.role == "gpu-box"]
+    assert [gpu.host for gpu in BASE_RACK.gpus] == gpu_boxes
+
+
+def test_the_gpu_is_healthy() -> None:
+    # Only a Fault may make a GPU look throttled, so the Base rack's must not.
+    (gpu,) = BASE_RACK.gpus
+    assert gpu.temperature_c < gpu.throttle_temperature_c - 10
+    assert gpu.max_clock_mhz * 0.9 < gpu.clock_mhz <= gpu.max_clock_mhz
+    assert 0 <= gpu.utilization_percent <= 100
+    assert 0 <= gpu.memory_used_gib <= gpu.memory_gib
+
+
 def test_host_and_container_names_are_unique() -> None:
     host_names = [host.name for host in BASE_RACK.hosts]
     container_names = [container.name for container in BASE_RACK.containers]

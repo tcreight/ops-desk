@@ -74,6 +74,14 @@ def test_get_container_returns_a_modeled_container(base_lab: SimulatedLab) -> No
     assert base_lab.get_container("dns").service == "unbound"
 
 
+def test_list_containers_returns_the_racks_containers(base_lab: SimulatedLab) -> None:
+    assert base_lab.list_containers() == BASE_RACK.containers
+
+
+def test_get_gpu_status_returns_the_hosts_gpus(base_lab: SimulatedLab) -> None:
+    assert base_lab.get_gpu_status("gpu-1") == BASE_RACK.gpus
+
+
 # --- Failing loudly (ADR-0006) ----------------------------------------------
 
 
@@ -93,6 +101,18 @@ def test_a_host_the_scenario_removed_is_not_modeled(smaller_lab: SimulatedLab) -
 def test_an_unmodeled_container_raises_a_clear_error(smaller_lab: SimulatedLab) -> None:
     with pytest.raises(NotModeledError, match="container 'llm' is not modeled"):
         smaller_lab.get_container("llm")
+
+
+def test_gpu_status_of_an_unmodeled_host_blames_the_host(smaller_lab: SimulatedLab) -> None:
+    with pytest.raises(NotModeledError, match="host 'gpu-1' is not modeled"):
+        smaller_lab.get_gpu_status("gpu-1")
+
+
+def test_gpu_status_of_a_host_without_a_gpu_is_an_error(base_lab: SimulatedLab) -> None:
+    with pytest.raises(
+        NotModeledError, match="no GPU is modeled on host 'pve-1'; hosts with a GPU: gpu-1"
+    ):
+        base_lab.get_gpu_status("pve-1")
 
 
 def test_not_modeled_is_a_lookup_error() -> None:
