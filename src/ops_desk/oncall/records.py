@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from typing import Annotated, Any, Self
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+# Terminal escape sequences: titles and links (OSC), then colours and cursor moves (CSI).
+_ESCAPES = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+)
+# Every other control character but tab and newline.
+_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def printable(text: str) -> str:
+    """What the model wrote, without what a terminal would act on.
+
+    That includes NUL, which Postgres can't store: one in a report makes the Desk
+    refuse all of it.
+    """
+    return _CONTROLS.sub("", _ESCAPES.sub("", text)).strip()
+
 
 def _not_blank(text: str) -> str:
-    if not text.strip():
+    if not (text := printable(text)):
         raise ValueError("must not be blank")
-    return text.strip()
+    return text
 
 
 # A validator, not `min_length`, which would let a string of spaces through. The
@@ -75,12 +92,13 @@ class Remark(_Record):
     """What the model wrote in one turn, beside its tool calls or before the Finding.
 
     The nearest there is to its reasoning. Its thinking isn't kept: the agent never
-    asks for it in readable form. Many turns have no remark.
+    asks for it in readable form. Many turns have no remark. If the last turn should
+    have been a Finding and wasn't, what it said instead is a remark too.
     """
 
     # The tool calls it goes with have the same number.
     turn: int
-    text: str
+    text: _Text
 
 
 class TokenUsage(_Record):

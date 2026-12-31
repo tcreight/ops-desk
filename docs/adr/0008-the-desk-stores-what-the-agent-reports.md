@@ -9,12 +9,12 @@ After each Investigation the On-call agent sends its record to `POST /investigat
 - **The report has a version.** The two packages can't share a model (ADR-0004), so a test sends the agent's real output to the real endpoint. A change that an agent already in use would trip over needs a new version.
 - **A report can be sent twice.** The agent gives each one an id and keeps it when it retries. The Desk stores one report per person and id.
 - **Migrations are numbered SQL files**, applied by `desk --migrate` in one transaction behind a lock, before the new version starts. The old version is still serving then, so a migration must leave it working.
-- **What the model wrote is stored, not what it thought.** Its remarks beside its tool calls are kept, each with the number of its turn. Its thinking blocks aren't: the agent never asks for them in readable form, and nothing we found says they may be stored and shown publicly. Newer models put their longer remarks in such blocks, so many turns will have no remark.
+- **What the model wrote is stored, not what it thought.** Its Remarks beside its tool calls or before the Finding are kept, each with the number of its turn. If it ended with prose where the Finding should be, that is kept as a Remark too. Its thinking blocks aren't: the agent never asks for them in readable form, and nothing we found says they may be stored and shown publicly. Newer models put their longer notes in such blocks, so many turns will have no Remark.
 
 ## Considered Options
 
 - **An MCP tool that stores the record**: rejected, because it would be the first tool that writes.
 - **Letting the Desk record its own tool calls**: it would be proof, but the Desk never sees the model, tokens, cost or Finding, and MCP calls to it carry no Investigation id.
 - **Anonymous writes on localhost**: rejected. Any web page open on that machine could post to it, and one more condition would stand between a public Desk and open writes.
-- **Alembic**: rejected, because it brings SQLAlchemy along for two tables and no ORM.
+- **Alembic**: rejected, because it brings SQLAlchemy along for three tables and no ORM.
 - **A connection pool**: rejected. The Desk and Neon both scale to zero, so its connections would usually be dead when needed. The Desk connects for each report, one report at a time.

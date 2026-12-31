@@ -12,7 +12,7 @@ from starlette.routing import Route
 from ops_desk import tracing
 from ops_desk.desk.access_tokens import AnswerRefusals, AuthKitTokenVerifier, SigningKeys
 from ops_desk.desk.auth import AuthSettings
-from ops_desk.desk.investigation_routes import investigations_route
+from ops_desk.desk.investigation_routes import investigations_route, why_not_storing
 from ops_desk.desk.investigation_store import InvestigationStore
 from ops_desk.desk.mcp_server import build_mcp_server
 from ops_desk.desk.request_log import LogRequests
@@ -66,7 +66,11 @@ def create_app(
     # limit on fetching them.
     verifier = AuthKitTokenVerifier(auth, resource, SigningKeys(auth.jwks_url)) if auth else None
     mcp_server = build_mcp_server(
-        lab, auth, resource, verifier, stores_investigations=store is not None
+        lab,
+        auth,
+        resource,
+        verifier,
+        stores_investigations=why_not_storing(store, has_auth=auth is not None) is None,
     )
     # Stateless JSON: the Desk never pushes messages to a client, and every
     # call is a pure read of a frozen Lab (ADR-0003). With no session state,

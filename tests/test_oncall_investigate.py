@@ -217,6 +217,36 @@ async def test_what_a_cut_short_turn_wrote_is_not_kept(desk: DeskConnection) -> 
     assert (await investigate_inc_1(desk, ScriptedModel([turn]))).remarks == ()
 
 
+async def test_a_remark_is_kept_without_what_a_terminal_would_obey(desk: DeskConnection) -> None:
+    # A NUL would also make the Desk refuse the whole report.
+    link = "\x1b]8;;https://example.com\x1b\\here\x1b]8;;\x1b\\"
+    remark = f"\x1b[2J\x1b[31mRed\x1b[0m\x00 \x9b1mbold\x07,\r\n\tthen {link}. 磁盘 \x1b"
+    finding = Finding(evidence=["a\x00b"], diagnosis="\x1b[1mFine.", recommended_actions=[])
+    script = [
+        asks(("list_hosts", {}), remark=remark),
+        asks(("list_hosts", {}), remark="\x00\x1b[0m"),
+        concludes(finding),
+    ]
+    investigation = await investigate_inc_1(desk, ScriptedModel(script))
+    assert investigation.remarks == (Remark(turn=1, text="Red bold,\n\tthen here. 磁盘"),)
+    assert investigation.finding == Finding(
+        evidence=["ab"], diagnosis="Fine.", recommended_actions=[]
+    )
+
+
+async def test_a_last_turn_that_is_no_finding_is_kept_as_a_remark(desk: DeskConnection) -> None:
+    prose = ModelTurn(text="I'd say the disk is failing.", usage=DEFAULT_USAGE, remark="Well.")
+    investigation = await investigate_inc_1(
+        desk, ScriptedModel([asks(("list_hosts", {}), remark="Look."), prose])
+    )
+    assert investigation.finding is None
+    assert investigation.remarks == (
+        Remark(turn=1, text="Look."),
+        Remark(turn=2, text="Well.\n\nI'd say the disk is failing."),
+    )
+    assert "The model wrote: Well.\n\nI'd say the disk is failing." in render(investigation)
+
+
 def test_the_limit_must_allow_a_tool_call() -> None:
     with pytest.raises(ValueError, match="from 2 to 1000"):
         AgentConfig(max_tool_calls=1)

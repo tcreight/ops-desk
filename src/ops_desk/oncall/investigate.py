@@ -30,6 +30,7 @@ from ops_desk.oncall.records import (
     TimeToDiagnose,
     TokenUsage,
     ToolCall,
+    printable,
 )
 
 type Clock = Callable[[], float]
@@ -148,7 +149,12 @@ class _Progress:
                     may_call_tools=not at_limit,
                 )
             )
-        return _read_finding(turn.text)
+        try:
+            return _read_finding(turn.text)
+        except InvestigationStoppedError:
+            # It was paid for, and may well say what the model made of it all.
+            self._remark(turn.text)
+            raise
 
     def _at_limit(self) -> bool:
         return len(self.tool_calls) >= self._max_tool_calls
@@ -161,9 +167,16 @@ class _Progress:
             # Checked before its tool requests: they may be cut off too.
             raise InvestigationStoppedError(turn.cut_short)
         self._turn += 1
-        if turn.remark:
-            self.remarks.append(Remark(turn=self._turn, text=turn.remark))
+        self._remark(turn.remark)
         return turn
+
+    def _remark(self, text: str) -> None:
+        """Keep it as this turn's remark, after any there already is: a turn has only one."""
+        if not (text := printable(text)):
+            return
+        if self.remarks and self.remarks[-1].turn == self._turn:
+            text = f"{self.remarks.pop().text}\n\n{text}"
+        self.remarks.append(Remark(turn=self._turn, text=text))
 
     async def _reply_to(self, request: ToolRequest) -> ToolReply:
         if self._at_limit():

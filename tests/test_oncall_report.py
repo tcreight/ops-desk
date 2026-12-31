@@ -39,6 +39,7 @@ __all__ = ["browser"]  # A fixture, used by name.
 pytestmark = pytest.mark.anyio
 
 BOTH = f"{LAB_READ} {INVESTIGATIONS_WRITE}"
+MAYBE_STORED = "THE INVESTIGATION MAY NOT HAVE BEEN STORED: "
 
 
 @pytest.fixture(autouse=True)
@@ -259,6 +260,7 @@ async def test_a_refusal_is_tried_again_only_if_that_can_help(status: int, attem
     async with desk.serve() as url:
         outcome = await report(url)
     assert outcome.status == "failed"
+    assert outcome.message.startswith("THE INVESTIGATION WAS NOT STORED: ")
     assert f"the Desk answered {status}" in outcome.message
     assert len(desk.bodies) == attempts
 
@@ -285,6 +287,8 @@ async def test_a_desk_that_is_gone_is_a_message_and_not_a_crash() -> None:
     outcome = await report(f"http://127.0.0.1:{free_port()}/mcp")
     assert outcome.status == "failed"
     assert "can't reach the Desk at" in outcome.message
+    # A connection can also break after the Desk has stored the report.
+    assert outcome.message.startswith(MAYBE_STORED)
 
 
 @pytest.mark.parametrize("answers", [True, False])
@@ -312,6 +316,8 @@ async def test_a_wait_is_announced_and_has_an_end(
     assert said == ["waiting"]
     assert outcome.status == ("stored" if answers else "failed")
     assert answers or "no answer from the Desk" in outcome.message
+    # The Desk may have stored it and been too slow to say so.
+    assert answers or outcome.message.startswith(MAYBE_STORED)
 
 
 async def test_a_quick_answer_is_not_announced() -> None:
@@ -336,6 +342,7 @@ def test_ctrl_c_while_reporting_does_not_lose_the_message(monkeypatch: pytest.Mo
     )
     assert outcome.status == "failed"
     assert "interrupted" in outcome.message
+    assert outcome.message.startswith(MAYBE_STORED)
 
 
 @pytest.mark.parametrize(

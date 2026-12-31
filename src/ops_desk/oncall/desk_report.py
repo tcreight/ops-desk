@@ -41,7 +41,8 @@ _WORTH_RETRYING = (408, 429, 502, 503, 504)
 class ReportOutcome:
     """What became of the report. `message` is for whoever ran the agent."""
 
-    # "no_storage": the Desk stores nothing, which is fine. "failed": it should have.
+    # "no_storage": the Desk stores nothing, which is fine. "failed": it should have, and
+    # as far as the agent knows it didn't.
     status: Literal["stored", "no_storage", "failed"]
     message: str
 
@@ -87,13 +88,13 @@ def _try_to_report(
     try:
         return asyncio.run(within_the_limit())
     except TimeoutError:
-        return _not_stored(f"no answer from the Desk at {desk_url} in {TOTAL_TIMEOUT_SECONDS} s")
+        return _maybe_stored(f"no answer from the Desk at {desk_url} in {TOTAL_TIMEOUT_SECONDS} s")
     except KeyboardInterrupt:
-        return _not_stored("interrupted before the Desk confirmed it")
+        return _maybe_stored("interrupted before the Desk confirmed it")
     except OAuthError as error:
         return _not_stored(_about_the_login(error, login))
     except httpx2.TransportError as error:
-        return _not_stored(f"can't reach the Desk at {desk_url}: {str(error) or 'no answer'}")
+        return _maybe_stored(f"can't reach the Desk at {desk_url}: {str(error) or 'no answer'}")
     except Exception as error:
         # The type only. There's no telling what an unexpected error quotes.
         return _not_stored(f"unexpected {type(error).__name__}")
@@ -165,6 +166,11 @@ def _about_the_login(error: OAuthError, login: DeskLogin) -> str:
             f" storage: run oncall again with {NEW_LOGIN_FLAG} to log in again"
         )
     return f"the login to the Desk stopped working: {login.explain(error)}"
+
+
+def _maybe_stored(reason: str) -> ReportOutcome:
+    """For when no answer came. The report may have arrived all the same."""
+    return ReportOutcome("failed", f"THE INVESTIGATION MAY NOT HAVE BEEN STORED: {reason}")
 
 
 def _not_stored(reason: str) -> ReportOutcome:

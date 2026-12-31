@@ -97,6 +97,7 @@ With auth on and `DESK_DATABASE_URL` set, the Desk stores what the On-call agent
 | no valid token, or a user who isn't allowed | 401, 403 or 503, as for `/mcp` |
 | a token without the `investigations:write` scope | 403 `insufficient_scope` |
 | a good report | 201 with its id, or 200 if the same report was stored before |
+| a report that stalls for 5 seconds, or takes over 30 to arrive | 408 |
 | a report that is malformed, or too large (over 4 MB or 50,000 JSON values) | 422 or 413 |
 | an Incident the Desk doesn't have, or a used report id with different content | 409 |
 | a good report, but the database can't be reached | 503 |
@@ -136,7 +137,7 @@ The agent then reports the Investigation to the Desk, with or without a Finding,
 
 A report can be at most 4 MB. That is about 60 of the longest answers a tool gives, so the default of 30 tool calls always fits. A larger one isn't stored: the agent still prints it, says that the Desk answered 413, and exits with 3 if it has a Finding.
 
-The exit code is 0 for a Finding, 3 for a Finding that the Desk should have stored but didn't (the Finding is still printed, and the agent says why), 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
+The exit code is 0 for a Finding, 3 for a Finding that the Desk should have stored but didn't, or didn't confirm (the Finding is still printed, and the agent says why), 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
 
 ### Log in to a Desk
 
