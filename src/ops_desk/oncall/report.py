@@ -19,8 +19,13 @@ def _lines(investigation: Investigation) -> Iterator[str]:
     yield ""
     if not investigation.tool_calls:
         yield "None."
+    remarks = {remark.turn: remark.text for remark in investigation.remarks}
     for number, call in enumerate(investigation.tool_calls, start=1):
+        if (remark := remarks.pop(call.turn, None)) is not None:
+            yield f"The model wrote: {remark}"
         yield _tool_call_line(number, call)
+    # With the Finding, or with calls that were never made.
+    yield from (f"The model wrote: {remark}" for remark in remarks.values())
     yield ""
     yield "# Finding"
     yield ""

@@ -39,9 +39,14 @@ def log_stopped(error: InvestigationStoppedError) -> None:
     """Say what kind of thing ended the Investigation without a Finding.
 
     A warning, so that it shows by default. What the error says is in the record,
-    and may quote the model or its API.
+    and may quote the model or its API. The log has only the type and place of it
+    and of what caused it.
     """
-    _log.warning("investigation stopped", error_type=type(error.__cause__ or error).__name__)
+    _log.warning(
+        "investigation stopped",
+        error_type=type(error.__cause__ or error).__name__,
+        exc_info=error,
+    )
 
 
 def log_finished(investigation: Investigation) -> None:

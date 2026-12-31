@@ -16,13 +16,15 @@ NOTHING_WRONG = Finding(
 )
 
 
-def asks(*calls: tuple[str, dict[str, Any]], usage: TokenUsage = DEFAULT_USAGE) -> ModelTurn:
+def asks(
+    *calls: tuple[str, dict[str, Any]], usage: TokenUsage = DEFAULT_USAGE, remark: str = ""
+) -> ModelTurn:
     """A turn that asks for these tool calls."""
     requests = tuple(
         ToolRequest(f"call-{number}", name, arguments)
         for number, (name, arguments) in enumerate(calls, start=1)
     )
-    return ModelTurn(text="", usage=usage, tool_requests=requests)
+    return ModelTurn(text="", usage=usage, tool_requests=requests, remark=remark)
 
 
 def concludes(finding: Finding = NOTHING_WRONG, usage: TokenUsage = DEFAULT_USAGE) -> ModelTurn:

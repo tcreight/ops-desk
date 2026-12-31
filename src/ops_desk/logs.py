@@ -61,6 +61,7 @@ FIELDS = frozenset(
         "port",
         "auth",
         "allowed_users",
+        "storage",
         "tracing",
         # The On-call agent
         "model",

@@ -126,7 +126,8 @@ def _reason(status: int, headers: Headers, lacks_scope: bool) -> str:
 
 
 def _level(status: int | None) -> int:
-    if status is not None and status >= 500 and status != 503:
+    # A 501 is a Desk without storage, saying so.
+    if status is not None and status >= 500 and status not in (501, 503):
         return logging.ERROR
     # A 404 is routine on a public address, where scanners come by all day.
     return logging.WARNING if status in _REFUSALS else logging.INFO

@@ -31,6 +31,19 @@ concurrency:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    services:
+      # Neon's default major version. Empty, and gone when the job ends. It has
+      # no password, because only this job can reach it.
+      postgres:
+        image: postgres:18.7@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          # The tests refuse a database with any other name.
+          POSTGRES_DB: ops_desk_throwaway
+        ports: ["127.0.0.1:5432:5432"]
+        options: >-
+          --health-cmd "pg_isready --username postgres --dbname ops_desk_throwaway"
+          --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Pinned by SHA: setup-uv publishes no moving major tags (`@v10` does
@@ -48,7 +61,10 @@ jobs:
         run: uv run ruff format --check .
       - name: Type check (strict)
         run: uv run pyright
+      # Without the variable the database tests fail here. They skip nowhere.
       - name: Tests
+        env:
+          OPS_DESK_TEST_POSTGRES: postgresql://postgres@127.0.0.1:5432/ops_desk_throwaway
         run: uv run pytest -v
 
   gitleaks:
@@ -79,6 +95,17 @@ jobs:
   # by a real MCP client under a public hostname, the way Fly serves it.
   image:
     runs-on: ubuntu-latest
+    services:
+      # As in the `checks` job.
+      postgres:
+        image: postgres:18.7@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: ops_desk_throwaway
+        ports: ["127.0.0.1:5432:5432"]
+        options: >-
+          --health-cmd "pg_isready --username postgres --dbname ops_desk_throwaway"
+          --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -102,7 +129,7 @@ jobs:
           docker run --rm --entrypoint python ops-desk -c '
           from importlib.util import find_spec
           from pathlib import Path
-          found = [name for name in ("pytest", "ruff", "pyright", "pre_commit") if find_spec(name)]
+          found = [name for name in ("pytest", "ruff", "pyright", "pre_commit", "pixeltable_pgserver") if find_spec(name)]
           assert not found, f"dev dependencies in the image: {found}"
           assert [p.name for p in Path("/app").iterdir()] == [".venv"], list(Path("/app").iterdir())
           '
@@ -119,6 +146,19 @@ jobs:
           timeout 30 docker run --rm ops-desk || code=$?
           echo "exit code $code"
           test "$code" = 2
+      # What Fly runs before each deploy: `release_command` in fly.toml, after
+      # the image's own entrypoint. First as it is before Neon is set up.
+      - name: Migrate
+        env:
+          DESK_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/ops_desk_throwaway
+        run: |
+          set -o pipefail
+          command="$(python3 -c 'import tomllib; print(tomllib.load(open("fly.toml", "rb"))["deploy"]["release_command"])')"
+          docker run --rm ops-desk "$command" 2>&1 | tee /dev/stderr | grep "there is nothing to do"
+          docker run --rm --network host --env DESK_DATABASE_URL ops-desk "$command" 2>&1 \
+            | tee /dev/stderr | grep "0001_investigations.sql"
+          docker run --rm --network host --env DESK_DATABASE_URL ops-desk "$command" 2>&1 \
+            | tee /dev/stderr | grep "nothing to do"
       # The issuer stands in for WorkOS AuthKit and makes its keys as it starts.
       # The host's network, so that it and the container reach each other at the
       # one address the token names.
@@ -131,10 +171,12 @@ jobs:
             --env DESK_AUTH_ISSUER=http://127.0.0.1:9000 \
             --env DESK_PUBLIC_URL=http://127.0.0.1:8100 \
             --env DESK_ALLOWED_USERS=user_ci \
+            --env DESK_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/ops_desk_throwaway \
             ops-desk --port 8100
           timeout 30 sh -c 'until curl -sf -o /dev/null http://127.0.0.1:9000/oauth2/jwks; do sleep 0.5; done'
           ONCALL_DESK_TOKEN="$(cat "$token")" uv run python -m tools.desk_smoke \
             http://127.0.0.1:8100 --scenario base --auth required
+          docker logs authed 2>&1 | grep '"storage": "on"'
       # reshaped-rack has different hosts from the default, so this fails if
       # DESK_SCENARIO is ignored.
       - name: Serve a chosen Scenario under a public hostname
@@ -196,14 +238,30 @@ jobs:
         run: uv sync --locked
       # Before touching Fly: a Desk that refuses its settings would replace the
       # one that is running. Only DESK_AUTH=off deploys an open Desk.
-      - name: Check the auth settings
+      - name: Check the settings
+        env:
+          DESK_DATABASE_URL: ${{ secrets.DESK_DATABASE_URL }}
         run: |
           uv run desk --host 0.0.0.0 --check
           if [ "$DESK_AUTH" = off ]; then
             echo "::warning::DESK_AUTH is off: this deploys a Desk that anyone can use."
           fi
       - uses: ./.github/actions/install-flyctl
-      # The key for that. A Fly secret and not `--env`, which anyone who can see the
+      # A Fly secret and not `--env`, which anyone who can see the app's
+      # configuration could read. Over stdin, so it is on no command line.
+      # --stage: the deploy below applies it, starting with the migration.
+      - name: Give Fly the database
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          DESK_DATABASE_URL: ${{ secrets.DESK_DATABASE_URL }}
+        run: |
+          if [ -z "$DESK_DATABASE_URL" ]; then
+            echo "DESK_DATABASE_URL is not set here, so what Fly has stays as it is."
+            exit 0
+          fi
+          printf 'DESK_DATABASE_URL=%s\n' "$DESK_DATABASE_URL" \
+            | "$RUNNER_TEMP/flyctl" secrets import --stage --app "$FLY_APP"
+      # The key for the traces. A Fly secret and not `--env`, which anyone who can see the
       # app's configuration could read. Over stdin, so it is on no command line.
       # --stage: the deploy below applies it.
       - name: Give Fly the tracing key
@@ -217,6 +275,8 @@ jobs:
           fi
           printf 'OTEL_EXPORTER_OTLP_HEADERS=%s\n' "$OTEL_EXPORTER_OTLP_HEADERS" \
             | "$RUNNER_TEMP/flyctl" secrets import --stage --app "$FLY_APP"
+      # Runs the migration first (`release_command` in fly.toml). If that fails,
+      # the version that is running stays.
       # --ha=false: one machine. The Desk is stateless and scales to zero, so a
       # standby would add cost and nothing else.
       - name: Deploy

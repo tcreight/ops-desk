@@ -13,8 +13,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from ops_desk.desk.access_tokens import AuthKitTokenVerifier, SigningKeys
-from ops_desk.desk.auth import LAB_READ, AuthSettings
+from ops_desk.desk.access_tokens import AuthKitTokenVerifier
+from ops_desk.desk.auth import INVESTIGATIONS_WRITE, LAB_READ, AuthSettings
 from ops_desk.desk.history_tools import add_history_tools
 from ops_desk.desk.strict_server import StrictMCPServer
 from ops_desk.desk.tool_errors import lab_errors_reach_the_client
@@ -31,23 +31,25 @@ READ_ONLY = ToolAnnotations(
 )
 
 
-def build_mcp_server(lab: LabBackend, auth: AuthSettings | None, mcp_path: str) -> MCPServer:
+def build_mcp_server(
+    lab: LabBackend,
+    auth: AuthSettings | None,
+    resource: str,
+    verifier: AuthKitTokenVerifier | None,
+    *,
+    stores_investigations: bool,
+) -> MCPServer:
     """Build the Desk's MCP server, with every tool reading from `lab`.
 
-    With `auth`, every request to it needs a token with `lab:read`. `mcp_path`
-    is where the Desk serves it, which is part of what tokens are issued for.
+    With `auth`, every request to it needs a token with `lab:read`, issued for
+    `resource` and accepted by `verifier`. If the Desk `stores_investigations`,
+    clients are also told about the scope for that. No tool ever uses it.
     """
-    # RFC 8707's resource: AuthKit puts it in a token's `aud`. Built from the
-    # configured URL, never from the request, which reaches the Desk from Fly's
-    # proxy as plain HTTP.
-    resource = f"{auth.public_url}{mcp_path}" if auth else ""
     server = StrictMCPServer(
         name="ops-desk",
         instructions="Read-only tools for investigating Incidents in a Lab.",
-        auth=_sdk_auth_settings(auth, resource) if auth else None,
-        token_verifier=AuthKitTokenVerifier(auth, resource, SigningKeys(auth.jwks_url))
-        if auth
-        else None,
+        auth=_sdk_auth_settings(auth, resource, stores_investigations) if auth else None,
+        token_verifier=verifier,
         # Leaves logging alone, instead of adding a plain-text handler.
         log_level=None,
     )
@@ -104,7 +106,9 @@ def build_mcp_server(lab: LabBackend, auth: AuthSettings | None, mcp_path: str) 
     return server
 
 
-def _sdk_auth_settings(auth: AuthSettings, resource: str) -> sdk_auth.AuthSettings:
+def _sdk_auth_settings(
+    auth: AuthSettings, resource: str, stores_investigations: bool
+) -> sdk_auth.AuthSettings:
     # From plain strings: `AnyHttpUrl(...)` would add a slash to the issuer,
     # and clients compare issuers exactly.
     return sdk_auth.AuthSettings.model_validate(
@@ -116,9 +120,11 @@ def _sdk_auth_settings(auth: AuthSettings, resource: str) -> sdk_auth.AuthSettin
             # covers every tool, including the next one somebody adds.
             "required_scopes": [LAB_READ],
             # Clients ask for everything listed here, and AuthKit fails a login
-            # that asks for a scope it doesn't have, so `investigations:write`
-            # is added when #11 needs it.
-            "scopes_supported": [LAB_READ],
+            # that asks for a scope that isn't one of its defaults. So the
+            # second one is listed only once there is a use for it.
+            "scopes_supported": [LAB_READ, INVESTIGATIONS_WRITE]
+            if stores_investigations
+            else [LAB_READ],
             "validate_token_resource": True,
         }
     )

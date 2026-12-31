@@ -48,6 +48,8 @@ class DeskLogin:
         # None if the login isn't kept, or came from the environment.
         self._kept_in: Path | None = None
         self._forget_first: UserAuth | None = None
+        # None if the token came from the environment.
+        self._user: UserAuth | None = None
 
     @classmethod
     def in_browser(
@@ -77,6 +79,7 @@ class DeskLogin:
         login._may_ask = may_ask
         login._kept_in = kept_in
         login._forget_first = user if new_login else None
+        login._user = user
         return login
 
     async def prepare(self) -> None:
@@ -85,6 +88,21 @@ class DeskLogin:
             # Other Desks' logins stay. AuthKit is told too, if it can be reached.
             await self._forget_first.delete_tokens()
             self._forget_first = None
+
+    @property
+    def is_from_environment(self) -> bool:
+        return self._user is None
+
+    async def for_plain_requests(self) -> httpx2.Auth | None:
+        """The same login, for requests to this Desk that aren't MCP. None if it asked for none.
+
+        It never opens a browser. The caller must send it to this Desk only.
+        """
+        if self._user is None:
+            return self.auth
+        if await self._user.get_tokens() is None:
+            return None
+        return BearerAuth(self._user.get_access_token)
 
     def explain(self, error: OAuthError) -> str:
         """What went wrong, and what to do if the kept logins can't be read."""

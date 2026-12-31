@@ -160,6 +160,21 @@ async def test_an_early_stop_is_explained(
     assert turn.cut_short == expected
 
 
+async def test_text_beside_tool_calls_is_kept_and_thinking_is_not() -> None:
+    thought = {**THINKING, "thinking": "a private thought"}
+    between = {**TOOL_USE, "id": "toolu_2"}
+    api = Api(
+        message(thought, text("First. "), TOOL_USE, text(" "), text("Second."), between),
+        message(thought, TOOL_USE),
+        message(text("In short:"), text("{}")),
+        message(text("{}")),
+    )
+    conversation = api.start()
+    turns = [await conversation.send(text="go on") for _ in range(4)]
+    assert [turn.remark for turn in turns] == ["First.\n\nSecond.", "", "In short:", ""]
+    assert turns[2].text == "{}"
+
+
 async def test_the_finding_is_read_from_the_last_text_block() -> None:
     turn = await Api(message(text("Done."), text('{"a": 1}'))).start().send(text="investigate")
     assert turn.text == '{"a": 1}'

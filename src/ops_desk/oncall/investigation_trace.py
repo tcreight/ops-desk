@@ -17,7 +17,7 @@ from opentelemetry.trace import SpanKind
 
 from ops_desk import tracing
 from ops_desk.oncall.desk_client import DeskTools, ToolOutcome
-from ops_desk.oncall.errors import InvestigationStoppedError
+from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
 from ops_desk.oncall.model import Model, ModelConversation, ModelTurn, ToolReply, ToolSpec
 from ops_desk.oncall.prices import cost_usd
 from ops_desk.oncall.records import Investigation, TokenUsage
@@ -65,8 +65,16 @@ def trace_investigation(desk: DeskTools, model: Model) -> Generator[Investigatio
         try:
             yield InvestigationTrace(span, _TracedDesk(desk), _TracedModel(model))
         except BaseException as error:
-            # Without a record: there was no Incident to investigate.
-            span.set("ops_desk.outcome", "not_started")
+            # No record came back. Without an Incident there was nothing to
+            # investigate; anything else went wrong in the agent itself.
+            match error:
+                case CannotInvestigateError():
+                    outcome = "not_started"
+                case asyncio.CancelledError():
+                    outcome = "interrupted"
+                case _:
+                    outcome = "crash"
+            span.set("ops_desk.outcome", outcome)
             span.fail(type(error).__name__)
             raise
 

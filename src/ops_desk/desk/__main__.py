@@ -28,6 +28,8 @@ from ops_desk.desk.auth import (
     choose_auth,
     reachable_by_others,
 )
+from ops_desk.desk.investigation_routes import why_not_storing
+from ops_desk.desk.storage_command import describe_storage, open_store, run_migrations
 from ops_desk.lab.scenario import BASE_SCENARIO, ScenarioError, load_scenario, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
 
@@ -51,6 +53,8 @@ class DeskArgs:
     auth: AuthSettings | None
     # Check the settings and stop.
     check: bool = False
+    # Bring the database's schema up to date and stop.
+    migrate: bool = False
     log_level: int = logging.INFO
 
 
@@ -137,6 +141,12 @@ def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
     parser.add_argument(
         "--check", action="store_true", help="check the settings and stop, without serving"
     )
+    parser.add_argument(
+        "--migrate",
+        action="store_true",
+        help="bring the database in $DESK_DATABASE_URL up to date and stop, without serving."
+        " Does nothing if there is none",
+    )
     logs.add_level_option(parser, "DESK_LOG_LEVEL", default="info")
     namespace = parser.parse_args(argv)
     # argparse hands back untyped attributes; copy them into a typed record.
@@ -148,6 +158,9 @@ def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
     if mode not in (None, "required", "off"):
         parser.error("DESK_AUTH must be 'required' or 'off'")
     host = str(namespace.host)
+    if namespace.migrate:
+        # It serves nobody, so who may use the Desk doesn't matter.
+        return DeskArgs(host, int(namespace.port), scenario, allowed_hosts, auth=None, migrate=True)
     try:
         auth = choose_auth(
             mode,
@@ -197,6 +210,9 @@ def _configure_tracing(args: DeskArgs, scenario: str) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.migrate:
+        run_migrations(os.environ)
+        return
     # Load before serving: a bad Scenario stops the Desk with the field at
     # fault, rather than starting a Desk that can't answer.
     try:
@@ -204,8 +220,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     except ScenarioError as error:
         sys.stderr.write(f"{error}\n")
         raise SystemExit(2) from error
+    store = open_store(os.environ, scenario.name)
     if args.check:
-        sys.stderr.write(f"{_describe_auth(args.auth)}\n")
+        sys.stderr.write(f"{_describe_auth(args.auth)}\n{describe_storage(store, args.auth)}\n")
         return
     # Up to here the command answers whoever ran it, in plain text. From here on
     # it is a service, and everything it writes is a log line.
@@ -219,11 +236,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         auth="required" if args.auth else "off",
         # The number of users, not who they are.
         allowed_users=len(args.auth.allowed_users) if args.auth else None,
+        storage="off" if why_not_storing(store, has_auth=args.auth is not None) else "on",
         tracing="on" if tracing.is_on() else "off",
     )
     # The Simulated lab is the only backend (ADR-0001). The Desk serves the
     # Scenario it was started with, and only that one.
-    app = create_app(SimulatedLab(scenario), allowed_hosts=args.allowed_hosts, auth=args.auth)
+    app = create_app(
+        SimulatedLab(scenario), allowed_hosts=args.allowed_hosts, auth=args.auth, store=store
+    )
     uvicorn.run(
         app,
         host=args.host,

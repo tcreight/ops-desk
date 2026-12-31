@@ -296,10 +296,15 @@ def _turn_from(message: Message) -> ModelTurn:
         raise InvestigationStoppedError(_UNREADABLE) from error
     _check_it_can_be_sent_back(message)
     texts = [block.text for block in response.content if isinstance(block, _TextBlock)]
+    asks_for_tools = any(isinstance(block, _ToolUseBlock) for block in response.content)
+    # Only text blocks. Newer models put their longer notes between tool calls in
+    # `thinking` blocks, which come back empty unless asked for.
+    remarks = texts if asks_for_tools else texts[:-1]
     return ModelTurn(
         # Claude may write a remark before its structured output, so that is in
         # the last text block.
         text=texts[-1] if texts else "",
+        remark="\n\n".join(text.strip() for text in remarks if text.strip()),
         usage=TokenUsage(
             uncached_input=response.usage.input_tokens,
             cache_write=response.usage.cache_creation_input_tokens or 0,

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import logging
 import os
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from ops_desk import logs, tracing
 from ops_desk.oncall.claude import ClaudeModel, api_key_from
@@ -16,11 +18,13 @@ from ops_desk.oncall.config import (
     DEFAULT_DESK_URL,
     DEFAULT_MAX_TOOL_CALLS,
     DEFAULT_MODEL,
+    MAX_TOOL_CALLS,
     MIN_TOOL_CALLS,
     AgentConfig,
 )
 from ops_desk.oncall.desk_client import connect_to_desk
 from ops_desk.oncall.desk_login import NEW_LOGIN_FLAG, TOKEN_VARIABLE, DeskLogin, desk_login
+from ops_desk.oncall.desk_report import report_to_desk
 from ops_desk.oncall.errors import CannotInvestigateError
 from ops_desk.oncall.investigate import investigate
 from ops_desk.oncall.model import Model
@@ -29,6 +33,8 @@ from ops_desk.oncall.report import render
 
 EXIT_NO_FINDING = 1
 EXIT_NOT_STARTED = 2
+# There is a Finding, but the Desk should have stored the Investigation and didn't.
+EXIT_NOT_STORED = 3
 # What a shell reports for a command stopped with Ctrl-C.
 EXIT_INTERRUPTED = 130
 
@@ -47,8 +53,8 @@ class OncallArgs:
 
 def _tool_call_limit(text: str) -> int:
     limit = int(text)
-    if limit < MIN_TOOL_CALLS:
-        raise argparse.ArgumentTypeError(f"must be at least {MIN_TOOL_CALLS}")
+    if not MIN_TOOL_CALLS <= limit <= MAX_TOOL_CALLS:
+        raise argparse.ArgumentTypeError(f"must be from {MIN_TOOL_CALLS} to {MAX_TOOL_CALLS}")
     return limit
 
 
@@ -121,14 +127,14 @@ def _at_a_terminal() -> bool:
     return sys.stderr.isatty()
 
 
-def _run(args: OncallArgs) -> Investigation:
+def _log_in(args: OncallArgs) -> DeskLogin:
+    return desk_login(os.environ, args.desk_url, may_ask=_at_a_terminal(), new_login=args.new_login)
+
+
+def _run(args: OncallArgs, api_key: str, login: DeskLogin) -> Investigation:
     """Run the Investigation. Once there is a record, nothing that goes wrong loses it."""
     finished: list[Investigation] = []
     try:
-        api_key = api_key_from(os.environ)
-        login = desk_login(
-            os.environ, args.desk_url, may_ask=_at_a_terminal(), new_login=args.new_login
-        )
         asyncio.run(_investigate_with_claude(args, api_key, login, finished.append))
     except KeyboardInterrupt, Exception:
         # With a record, only closing the connections was cut short or failed.
@@ -156,6 +162,20 @@ def _print(investigation: Investigation) -> None:
         os.close(devnull)
 
 
+def _say_it_is_reporting() -> None:
+    sys.stderr.write(
+        "\noncall: still reporting the Investigation to the Desk. Ctrl-C stops waiting.\n"
+    )
+
+
+def _is_on_this_machine(desk_url: str) -> bool:
+    host = urlsplit(desk_url).hostname or ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
+
+
 @tracing.flushed_at_the_end()
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
@@ -163,7 +183,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     logs.configure("oncall", args.log_level)
     tracing.configure("oncall")
     try:
-        investigation = _run(args)
+        api_key = api_key_from(os.environ)
+        login = _log_in(args)
+        investigation = _run(args, api_key, login)
+        # Printed first, so that nothing about storing it can get in the way.
         _print(investigation)
     except CannotInvestigateError as error:
         sys.stderr.write(f"oncall: {error}\n")
@@ -173,8 +196,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         # second one while printing.
         sys.stderr.write("oncall: interrupted\n")
         raise SystemExit(EXIT_INTERRUPTED) from error
+    outcome = report_to_desk(investigation, args.desk_url, login, on_wait=_say_it_is_reporting)
+    if outcome.status != "no_storage" or not _is_on_this_machine(args.desk_url):
+        # A local Desk seldom has storage, so there it is no news.
+        sys.stderr.write(f"\noncall: {outcome.message}\n")
     if investigation.finding is None:
         raise SystemExit(EXIT_NO_FINDING)
+    if outcome.status == "failed":
+        raise SystemExit(EXIT_NOT_STORED)
 
 
 if __name__ == "__main__":

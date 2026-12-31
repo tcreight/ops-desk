@@ -26,6 +26,7 @@ from ops_desk.oncall.records import (
     Finding,
     Incident,
     Investigation,
+    Remark,
     TimeToDiagnose,
     TokenUsage,
     ToolCall,
@@ -79,6 +80,7 @@ async def _investigate(
         model=model.name,
         max_tool_calls=config.max_tool_calls,
         tool_calls=tuple(progress.tool_calls),
+        remarks=tuple(progress.remarks),
         finding=finding,
         failure=failure,
         time_to_diagnose=TimeToDiagnose(
@@ -99,7 +101,9 @@ class _Progress:
         self._desk = desk
         self._max_tool_calls = max_tool_calls
         self._clock = clock
+        self._turn = 0
         self.tool_calls: list[ToolCall] = []
+        self.remarks: list[Remark] = []
         self.tokens = TokenUsage()
         self.billed_tokens = TokenUsage()
 
@@ -156,6 +160,9 @@ class _Progress:
         if turn.cut_short is not None:
             # Checked before its tool requests: they may be cut off too.
             raise InvestigationStoppedError(turn.cut_short)
+        self._turn += 1
+        if turn.remark:
+            self.remarks.append(Remark(turn=self._turn, text=turn.remark))
         return turn
 
     async def _reply_to(self, request: ToolRequest) -> ToolReply:
@@ -180,6 +187,7 @@ class _Progress:
             raise
         finally:
             call = ToolCall(
+                turn=self._turn,
                 name=name,
                 arguments=arguments,
                 result=outcome.text,

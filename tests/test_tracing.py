@@ -248,6 +248,33 @@ async def test_an_interrupted_investigation_still_has_its_spans(
     assert said(named(spans, "invoke_agent")[0])["ops_desk.outcome"] == "no_finding"
 
 
+@pytest.mark.parametrize(
+    ("ends_with", "outcome"),
+    [
+        (InvestigationStoppedError("gone"), "not_started"),
+        (RuntimeError("a bug"), "crash"),
+        (asyncio.CancelledError(), "interrupted"),
+    ],
+)
+async def test_only_a_missing_incident_is_called_not_started(
+    ends_with: BaseException, outcome: str, spans: InMemorySpanExporter
+) -> None:
+    class BrokenDesk(IncidentOnlyDesk):
+        async def call(self, name: str, arguments: Mapping[str, Any]) -> ToolOutcome:
+            raise ends_with
+
+    with pytest.raises(BaseException):  # noqa: B017 - a different one each time
+        await investigate(None, BrokenDesk(), ScriptedModel([]), AgentConfig())
+    assert said(named(spans, "invoke_agent")[0])["ops_desk.outcome"] == outcome
+
+
+async def test_a_crash_after_the_incident_was_read_is_a_crash(spans: InMemorySpanExporter) -> None:
+    model = ScriptedModel([RuntimeError("a bug")])
+    with pytest.raises(RuntimeError):
+        await investigate(None, IncidentOnlyDesk(), model, AgentConfig())
+    assert said(named(spans, "invoke_agent")[0])["ops_desk.outcome"] == "crash"
+
+
 async def test_an_incident_id_that_could_be_anything_is_left_out(
     spans: InMemorySpanExporter,
 ) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import io
 import os
@@ -10,7 +11,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -21,14 +22,18 @@ from anyio.abc import TaskStatus
 from anyio.from_thread import start_blocking_portal
 from mcp.types import Tool, ToolAnnotations
 
+from ops_desk.desk import investigation_report
 from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 from ops_desk.oncall import cli
 from ops_desk.oncall.claude import ClaudeModel
-from ops_desk.oncall.config import AgentConfig
+from ops_desk.oncall.config import MAX_TOOL_CALLS, AgentConfig
 from ops_desk.oncall.desk_client import connect_to_desk, read_only_tools
+from ops_desk.oncall.desk_login import DeskLogin
+from ops_desk.oncall.desk_report import ReportOutcome
 from ops_desk.oncall.errors import InvestigationStoppedError
-from ops_desk.oncall.model import ModelTurn, ToolReply
+from ops_desk.oncall.model import Model, ModelTurn, ToolReply
+from ops_desk.oncall.records import Investigation
 from tests.helpers import running_desk
 from tests.scripted_model import NOTHING_WRONG, SAMPLE_SCRIPT, ScriptedModel
 from tests.test_oncall_claude import FAKE_KEY, TOOL_USE, Api, client_answering, message, text
@@ -97,11 +102,58 @@ def test_the_model_and_the_tool_call_limit_are_config() -> None:
     assert args.config == AgentConfig(model="claude-opus-5-5", max_tool_calls=5)
 
 
-@pytest.mark.parametrize("limit", ["1", "-1", "many"])
+@pytest.mark.parametrize("limit", ["1", "-1", "many", "1001"])
 def test_a_useless_tool_call_limit_is_refused(limit: str) -> None:
     with pytest.raises(SystemExit) as raised:
         cli.parse_args(["--max-tool-calls", limit])
     assert raised.value.code == 2
+
+
+def test_the_agent_never_makes_more_tool_calls_than_the_desk_stores() -> None:
+    assert MAX_TOOL_CALLS == investigation_report.MAX_TOOL_CALLS
+    limit = ["--max-tool-calls", str(MAX_TOOL_CALLS)]
+    assert cli.parse_args(limit).config.max_tool_calls == MAX_TOOL_CALLS
+
+
+@pytest.mark.parametrize(
+    ("url", "local"),
+    [
+        ("http://127.0.0.1:8000/mcp", True),
+        ("http://localhost:8000/mcp", True),
+        ("http://[::1]:8000/mcp", True),
+        ("https://desk.example/mcp", False),
+        ("https://localhost.example/mcp", False),
+        ("http://192.0.2.1/mcp", False),
+    ],
+)
+async def test_only_a_desk_elsewhere_is_worth_a_line_when_it_stores_nothing(
+    url: str,
+    local: bool,
+    desk_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    report = cli.report_to_desk
+
+    def to_the_real_desk(
+        investigation: Investigation, _: str, login: DeskLogin, on_wait: Callable[[], None]
+    ) -> ReportOutcome:
+        return report(investigation, desk_url, login, on_wait)
+
+    async def on_the_real_desk(
+        args: cli.OncallArgs, model: Model, login: DeskLogin | None, keep: Callable[..., None]
+    ) -> Investigation:
+        return await investigate(dataclasses.replace(args, desk_url=desk_url), model, None, keep)
+
+    investigate = cli.investigate_on_desk
+    monkeypatch.setattr(cli, "report_to_desk", to_the_real_desk)
+    monkeypatch.setattr(cli, "investigate_on_desk", on_the_real_desk)
+    use_script(monkeypatch, ScriptedModel(SAMPLE_SCRIPT))
+    assert await oncall("--desk", url) == 0
+    error = capsys.readouterr().err
+    assert error.count("oncall: not stored. This Desk doesn't store") == (0 if local else 1)
+    if local:
+        assert error == ""
 
 
 async def test_one_command_prints_a_finding_and_time_to_diagnose(

@@ -60,12 +60,27 @@ class Finding(_Record):
 class ToolCall(_Record):
     """One call to a Desk tool."""
 
+    # Which of the model's turns asked for it, from 1. The agent makes the first
+    # call itself, before any turn, so that one has 0.
+    turn: int
     name: str
     arguments: dict[str, Any]
     # The exact text the model was given.
     result: str
     is_error: bool
     seconds: float
+
+
+class Remark(_Record):
+    """What the model wrote in one turn, beside its tool calls or before the Finding.
+
+    The nearest there is to its reasoning. Its thinking isn't kept: the agent never
+    asks for it in readable form. Many turns have no remark.
+    """
+
+    # The tool calls it goes with have the same number.
+    turn: int
+    text: str
 
 
 class TokenUsage(_Record):
@@ -109,6 +124,7 @@ class Investigation(_Record):
     model: str
     max_tool_calls: int
     tool_calls: tuple[ToolCall, ...]
+    remarks: tuple[Remark, ...] = ()
     finding: Finding | None = None
     failure: str | None = None
     time_to_diagnose: TimeToDiagnose

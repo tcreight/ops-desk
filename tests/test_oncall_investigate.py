@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import itertools
 import json
 from collections.abc import AsyncIterator, Mapping
@@ -27,7 +28,7 @@ from ops_desk.oncall.investigate import investigate
 from ops_desk.oncall.model import ModelTurn, ToolSpec
 from ops_desk.oncall.prices import cost_usd
 from ops_desk.oncall.prompt import LIMIT_REACHED_NOTE, NOT_RUN, SYSTEM_PROMPT
-from ops_desk.oncall.records import Finding, Investigation, TokenUsage
+from ops_desk.oncall.records import Finding, Investigation, Remark, TokenUsage
 from ops_desk.oncall.report import render
 from tests.helpers import running_desk
 from tests.scripted_model import (
@@ -181,8 +182,43 @@ async def test_asking_for_tools_after_the_limit_is_a_failure(desk: DeskConnectio
     assert len(investigation.tool_calls) == 2
 
 
+async def test_what_the_model_wrote_is_kept_with_its_turns_tool_calls(
+    desk: DeskConnection,
+) -> None:
+    script = [
+        asks(("list_hosts", {}), ("get_host", {"name": "pve-3"}), remark="Look at the hosts."),
+        asks(("list_containers", {})),
+        dataclasses.replace(concludes(), remark="That settles it."),
+    ]
+    investigation = await investigate_inc_1(desk, ScriptedModel(script))
+    assert [(call.name, call.turn) for call in investigation.tool_calls] == [
+        ("get_incident", 0),
+        ("list_hosts", 1),
+        ("get_host", 1),
+        ("list_containers", 2),
+    ]
+    assert investigation.remarks == (
+        Remark(turn=1, text="Look at the hosts."),
+        Remark(turn=3, text="That settles it."),
+    )
+    printed = render(investigation).partition("# Finding")[0].splitlines()
+    assert [line.partition("(")[0] for line in printed if line][2:] == [
+        "1. get_incident",
+        "The model wrote: Look at the hosts.",
+        "2. list_hosts",
+        "3. get_host",
+        "4. list_containers",
+        "The model wrote: That settles it.",
+    ]
+
+
+async def test_what_a_cut_short_turn_wrote_is_not_kept(desk: DeskConnection) -> None:
+    turn = dataclasses.replace(concludes(), remark="Half a", cut_short="cut off")
+    assert (await investigate_inc_1(desk, ScriptedModel([turn]))).remarks == ()
+
+
 def test_the_limit_must_allow_a_tool_call() -> None:
-    with pytest.raises(ValueError, match="at least 2"):
+    with pytest.raises(ValueError, match="from 2 to 1000"):
         AgentConfig(max_tool_calls=1)
 
 
