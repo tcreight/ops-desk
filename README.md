@@ -31,15 +31,18 @@ The Desk serves one Scenario from a Simulated lab, over MCP's streamable HTTP tr
 
 Every tool is read-only (ADR-0002):
 
-| Tool | Argument | Returns |
+| Tool | Arguments | Returns |
 |---|---|---|
 | `list_hosts` | none | every host in the Lab |
 | `get_host` | `name` | one host |
 | `list_containers` | none | every container and the host it runs on |
 | `get_container` | `name` | one container |
 | `get_gpu_status` | `host` | every GPU in that host: its readings and its limits |
+| `get_metric_series` | `subject`, `metric`, optional `start` and `end` | one metric of one host or container over a time window |
+| `search_logs` | all optional: `subject`, `text`, `start`, `end` | log lines, filtered by host or container, text and time window |
+| `get_incident` | `incident_id`, needed only when there is more than one | the Incident that started the Investigation |
 
-Asking for a host or container the Scenario doesn't model, or for the GPUs of a host that has none, is a tool error that lists the names that would work. It is never an empty result. So is an argument the tool doesn't have.
+Asking for a host, container, metric or Incident the Scenario doesn't model, or for the GPUs of a host that has none, is a tool error that says what does exist. So is an argument the tool doesn't have. A time window must fall inside the Scenario's history, which is the 24 hours up to its Lab clock. Only a log search can return an empty result, when nothing matches.
 
 ## Scenarios
 
@@ -59,12 +62,21 @@ containers:
   remove: [llm, notebooks]       # a removed host's containers must go or move too; its GPUs go with it
   change:
     media: {host: pve-4}
-faults: []                       # none is valid
+faults:                          # optional: a Scenario may have none
+  - {type: failing-disk, target: pve-3}
 incidents:
-  - {id: INC-1, summary: pve-2 memory pressure, fired_at: 2026-12-01T02:55:00Z, subject: pve-2}
+  - {id: INC-1, summary: pve-3 disk I/O latency high, fired_at: 2026-12-01T02:55:00Z, subject: pve-3}
 ```
 
 Host addresses must be in 198.51.100.0/24, and an fqdn is always `<name>.base.example`, so every Scenario stays fictional. A Scenario can't add or change GPUs yet, so a host it adds has none, even a `gpu-box`. A malformed file stops with the file name and the field at fault, for example `lab.yaml: hosts.add[0].cpu_cores: Input should be a valid integer`.
+
+When a Scenario loads, every host and container gets 24 hours of healthy metrics and logs, generated from the seed. Each Fault then adds its own symptoms. The Fault types are in `src/ops_desk/lab/fault_types/`:
+
+| Fault type | Target | Symptoms |
+| --- | --- | --- |
+| `failing-disk` | a host | rising I/O latency and reallocated and pending sectors, kernel and smartd log lines, and slow writes in the host's containers |
+
+To add one, implement `FaultType` (`interface.py`) and list it in `KNOWN_FAULT_TYPES`. No Desk tool ever shows a Fault, its type or the Scenario's name, because only the grader may know them. Keep them out of symptom text and Incident summaries too.
 
 ```bash
 uv run scenario render my-lab.yaml   # print the generated state as sorted JSON

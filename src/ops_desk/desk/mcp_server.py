@@ -15,6 +15,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from ops_desk.desk.history_tools import add_history_tools
 from ops_desk.desk.strict_server import StrictMCPServer
 from ops_desk.lab.backend import LabBackend
 from ops_desk.lab.errors import NotModeledError
@@ -98,4 +99,5 @@ def build_mcp_server(lab: LabBackend) -> MCPServer:
         with _lookup_errors_reach_the_client():
             return list(lab.get_gpu_status(host))
 
+    add_history_tools(server, lab, READ_ONLY)
     return server

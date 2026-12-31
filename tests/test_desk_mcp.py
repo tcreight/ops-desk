@@ -102,8 +102,11 @@ async def test_the_desk_serves_exactly_these_tools(desk_url: str) -> None:
         "get_container",
         "get_gpu_status",
         "get_host",
+        "get_incident",
+        "get_metric_series",
         "list_containers",
         "list_hosts",
+        "search_logs",
     ]
 
 

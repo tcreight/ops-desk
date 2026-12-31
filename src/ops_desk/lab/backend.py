@@ -6,9 +6,11 @@ one is ever written, lives outside it.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol
 
-from ops_desk.lab.models import Container, Gpu, Host
+from ops_desk.lab.models import Container, Gpu, Host, Incident
+from ops_desk.lab.telemetry import LogSearchResult, MetricSeries
 
 
 class LabBackend(Protocol):
@@ -36,4 +38,36 @@ class LabBackend(Protocol):
 
     def get_gpu_status(self, host: str) -> tuple[Gpu, ...]:
         """Every GPU in `host`. A host with no GPU raises too."""
+        ...
+
+    def get_metric_series(
+        self,
+        subject: str,
+        metric: str,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> MetricSeries:
+        """One metric of one host or container. An omitted bound means all the history there is.
+
+        Raises `NotModeledError` for an unknown subject or metric, or a window
+        outside the history, and `InvalidWindowError` for a backwards window.
+        """
+        ...
+
+    def search_logs(
+        self,
+        subject: str | None = None,
+        text: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> LogSearchResult:
+        """Log lines that match every filter given. Raises as `get_metric_series` does."""
+        ...
+
+    def get_incident(self, incident_id: str | None = None) -> Incident:
+        """The Incident with this id, or the only one when no id is given.
+
+        Raises `NotModeledError` if there is no such Incident, or if no id is
+        given and there is more than one.
+        """
         ...
