@@ -12,9 +12,11 @@ from starlette.routing import Route
 from ops_desk import tracing
 from ops_desk.desk.access_tokens import AnswerRefusals, AuthKitTokenVerifier, SigningKeys
 from ops_desk.desk.auth import AuthSettings
-from ops_desk.desk.investigation_routes import investigations_route
+from ops_desk.desk.investigation_reader import InvestigationReader
+from ops_desk.desk.investigation_routes import investigations_route, why_not_storing
 from ops_desk.desk.investigation_store import InvestigationStore
 from ops_desk.desk.mcp_server import build_mcp_server
+from ops_desk.desk.replay_pages import replay_routes
 from ops_desk.desk.request_log import LogRequests
 from ops_desk.desk.request_trace import TraceRequests
 from ops_desk.lab.backend import LabBackend
@@ -56,7 +58,7 @@ def create_app(
     `allowed_hosts` are the public hostnames it is reached by, besides localhost.
     Without `auth`, anyone who can reach the Desk can use its tools; whether
     that is acceptable is decided in `auth.choose_auth`. Without `store`, or
-    without `auth`, it stores no Investigations.
+    without `auth`, it stores no Investigations. The replay pages need only `store`.
     """
     # RFC 8707's resource: AuthKit puts it in a token's `aud`. Built from the
     # configured URL, never from the request, which reaches the Desk from Fly's
@@ -66,7 +68,11 @@ def create_app(
     # limit on fetching them.
     verifier = AuthKitTokenVerifier(auth, resource, SigningKeys(auth.jwks_url)) if auth else None
     mcp_server = build_mcp_server(
-        lab, auth, resource, verifier, stores_investigations=store is not None
+        lab,
+        auth,
+        resource,
+        verifier,
+        stores_investigations=why_not_storing(store, has_auth=auth is not None) is None,
     )
     # Stateless JSON: the Desk never pushes messages to a client, and every
     # call is a pure read of a frozen Lab (ADR-0003). With no session state,
@@ -104,6 +110,8 @@ def create_app(
         return {"status": "ok"}
 
     app.router.routes.append(investigations_route(lab, store, verifier, resource))
+    # For anybody, without a login, whether or not the Desk has auth. They only read.
+    app.router.routes += replay_routes(InvestigationReader(store.database) if store else None)
 
     # The whole SDK app is mounted at the root, not at MCP_PATH. Mounting at
     # MCP_PATH makes `POST /mcp` answer 307 to `/mcp/`, which breaks clients

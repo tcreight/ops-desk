@@ -14,6 +14,8 @@ dependencies = [
     "fastapi>=0.168",
     # Already there through mcp, which uses both for the same jobs.
     "httpx2>=2.18",
+    # The replay pages, with escaping on.
+    "jinja2>=3.1.6",
     "mcp>=2.4,<3",
     "opentelemetry-api>=1.46.2",
     "opentelemetry-exporter-otlp-proto-http>=1.46.2",

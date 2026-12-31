@@ -51,8 +51,12 @@ A symptom of a Fault (or a false alarm) that starts an Investigation. A free-for
 _Avoid_: page, ticket, issue, event
 
 **Investigation**:
-One run of the On-call agent on one Incident: every tool call it made, what it cost, how long it took, and the Finding it produced.
+One run of the On-call agent on one Incident: every tool call it made, its Remarks, what it cost, how long it took, and the Finding it produced.
 _Avoid_: run, session, trace, conversation
+
+**Remark**:
+What the On-call agent wrote beside its tool calls, before its Finding, or as its last words where a Finding should have been. Many turns have none, and it is never the model's hidden thinking.
+_Avoid_: thought, reasoning, comment, note
 
 **Time to diagnose**:
 How long an Investigation took from Incident to Finding, counted in tool calls, tokens, cost and wall-clock time.

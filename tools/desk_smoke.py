@@ -2,7 +2,8 @@
 
     uv run python -m tools.desk_smoke <base URL> --scenario <name> --auth required|off
 
-Waits for the health check. With auth off, it then calls `list_hosts` over MCP
+Waits for the health check, then opens the public replay pages, which need no token
+either way. With auth off, it then calls `list_hosts` over MCP
 and compares the answer with the hosts of the packaged Scenario the Desk should
 be serving.
 
@@ -56,6 +57,18 @@ async def check_list_hosts(base_url: str, scenario: str, token: str | None = Non
         result = await client.call_tool("list_hosts", {})
     if result.is_error or result.structured_content != expected:
         raise SystemExit(f"list_hosts did not return the {scenario} Scenario's hosts: {result}")
+
+
+def check_replay(base_url: str) -> None:
+    """Fail unless anybody can open the replay pages, or is told there is no database."""
+    # Longer than the Desk gives itself, so that its own answer arrives.
+    response = httpx2.get(f"{base_url}/replay", timeout=30)
+    if response.status_code not in (200, 501):
+        raise SystemExit(f"{base_url}/replay answered {response.status_code}")
+    if "<h1>" not in response.text or "Content-Security-Policy" not in response.headers:
+        raise SystemExit(f"{base_url}/replay is not the replay page")
+    shows = "shows Investigations" if response.status_code == 200 else "has no database"
+    sys.stdout.write(f"{base_url}/replay: open to everyone, and {shows}\n")
 
 
 def _expect(what: str, actual: object, expected: object) -> None:
@@ -115,6 +128,7 @@ def main() -> None:
     args = parser.parse_args()
     base_url = str(args.url).rstrip("/")
     wait_for_health(base_url, float(args.timeout))
+    check_replay(base_url)
     token = os.environ.get("ONCALL_DESK_TOKEN") or None
     if args.auth == "required":
         check_auth(base_url)

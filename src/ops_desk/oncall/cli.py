@@ -33,7 +33,8 @@ from ops_desk.oncall.report import render
 
 EXIT_NO_FINDING = 1
 EXIT_NOT_STARTED = 2
-# There is a Finding, but the Desk should have stored the Investigation and didn't.
+# There is a Finding, but the Desk should have stored the Investigation and didn't, or
+# never said that it did.
 EXIT_NOT_STORED = 3
 # What a shell reports for a command stopped with Ctrl-C.
 EXIT_INTERRUPTED = 130

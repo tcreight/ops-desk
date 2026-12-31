@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
@@ -78,6 +79,15 @@ def _storable_json(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _storable_time(at: datetime) -> datetime:
+    try:
+        # Postgres would take these, but Python couldn't read them back.
+        at.astimezone(UTC)
+    except OverflowError:
+        raise ValueError("must be a time that exists in UTC, in the years 1 to 9999") from None
+    return at
+
+
 _Text = Annotated[str, AfterValidator(_storable)]
 _Name = Annotated[_Text, Field(min_length=1, max_length=200)]
 _Seconds = Annotated[float, Field(ge=0, le=10_000_000, allow_inf_nan=False)]
@@ -95,7 +105,7 @@ class _Reported(BaseModel):
 class ReportedIncident(_Reported):
     id: _Name
     summary: _Text
-    fired_at: AwareDatetime
+    fired_at: Annotated[AwareDatetime, AfterValidator(_storable_time)]
     subject: _Text | None
 
 

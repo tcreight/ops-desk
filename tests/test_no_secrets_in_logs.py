@@ -366,7 +366,12 @@ async def test_a_report_stuck_in_the_database_does_not_cost_the_last_spans(
     with running_collector() as collector, socket.create_server(("127.0.0.1", 0)) as silent:
         # Accepts the connection and never says a word, like a database that hangs.
         stuck = f"postgresql://desk@127.0.0.1:{silent.getsockname()[1]}/desk"
-        settings = tracing_to(collector, "x-honeycomb-team=a-key") | {"DESK_DATABASE_URL": stuck}
+        settings = tracing_to(collector, "x-honeycomb-team=a-key") | {
+            "DESK_DATABASE_URL": stuck,
+            # Ten minutes. Otherwise the export every few seconds would send the span,
+            # and this would pass without the one at the end.
+            "OTEL_BSP_SCHEDULE_DELAY": "600000",
+        }
         token = issuer.token(scope=BOTH)
         with running_desk_process(issuer, SAFE, token, "unused", settings) as (process, _):
             async with Client(issuer.resource, auth=BearerAuth(token)) as client:

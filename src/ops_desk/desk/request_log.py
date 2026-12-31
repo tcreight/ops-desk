@@ -33,6 +33,8 @@ class _Answer:
     # None if the caller left before there was an answer.
     status: int | None = None
     lacks_scope: bool = False
+    # Set by `note_path`: the path as it is in the routes, such as `/replay/{id}`.
+    path: str | None = None
     # Set by `note_refusal`.
     reason: str | None = None
     error_type: str | None = None
@@ -48,11 +50,18 @@ def note_refusal(reason: str, error: Exception | None = None) -> None:
         answer.error_type = type(error).__name__ if error is not None else None
 
 
+def note_path(path: str) -> None:
+    """Log the current request under `path`, which must be the route's own fixed text."""
+    if (answer := _answer.get()) is not None:
+        answer.path = path
+
+
 class LogRequests:
     """ASGI middleware. Goes outside everything that can refuse a request.
 
     Only paths in `known_paths` are logged as they are. The rest is up to the
-    caller, and may be a token pasted in the wrong place. A health check that
+    caller, and may be a token pasted in the wrong place. A route with a parameter
+    in its path calls `note_path`, so that the log has the route without the value. A health check that
     passes (`quiet_path`) isn't logged: there is one every 30 seconds.
     """
 
@@ -93,7 +102,7 @@ class LogRequests:
                     _level(answer.status),
                     "request",
                     method=method if method in _METHODS else OTHER,
-                    path=path if path in self._known_paths else OTHER,
+                    path=answer.path or (path if path in self._known_paths else OTHER),
                     status=answer.status,
                     seconds=round(time.monotonic() - started, 4),
                     **_why_refused(answer, Headers(scope=scope)),

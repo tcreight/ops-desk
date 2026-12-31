@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{% endblock %} · ops-desk</title>
+<meta name="description" content="{% block description %}An AI On-call agent investigates alerts on a Simulated lab. Replay what it did, step by step.{% endblock %}">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230b5f57'/%3E%3Cpath d='M2 9h3l2-5 2 8 2-3h3' fill='none' stroke='%23fff' stroke-width='1.5'/%3E%3C/svg%3E">
+<style>{{ style|safe }}</style>
+</head>
+<body>
+<header class="site">
+<a class="brand" href="{{ list_path }}">ops-desk</a>
+<span>Investigation replays</span>
+</header>
+<main>
+{% block main %}{% endblock %}
+</main>
+<footer class="site">
+<p>The Lab is simulated: every machine, alert and log line here is fictional. The Desk shows each Investigation as the On-call agent reported it.</p>
+<p><a href="https://github.com/tcreight/ops-desk">Source code and documentation on GitHub</a></p>
+</footer>
+</body>
+</html>

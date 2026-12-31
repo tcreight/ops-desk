@@ -177,6 +177,7 @@ jobs:
           ONCALL_DESK_TOKEN="$(cat "$token")" uv run python -m tools.desk_smoke \
             http://127.0.0.1:8100 --scenario base --auth required
           docker logs authed 2>&1 | grep '"storage": "on"'
+          curl -sf http://127.0.0.1:8100/replay | grep "No Investigations are stored yet"
       # reshaped-rack has different hosts from the default, so this fails if
       # DESK_SCENARIO is ignored.
       - name: Serve a chosen Scenario under a public hostname

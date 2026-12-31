@@ -1,6 +1,10 @@
 # ops-desk
 An agentic ops department for your home lab.
 
+An alert fires on a fictional rack. An AI On-call agent investigates it with read-only tools and writes a Finding. **Replays** show every step of that in a browser, with no login.
+
+**Not live yet.** The link goes here once the Desk is [deployed](#deploy-to-flyio) and has an Investigation to show. Until then, [look at the pages on your own machine](#replay-an-investigation).
+
 ## Develop
 
 Needs [uv](https://docs.astral.sh/uv/). It installs Python 3.14 and every dev tool.
@@ -97,6 +101,7 @@ With auth on and `DESK_DATABASE_URL` set, the Desk stores what the On-call agent
 | no valid token, or a user who isn't allowed | 401, 403 or 503, as for `/mcp` |
 | a token without the `investigations:write` scope | 403 `insufficient_scope` |
 | a good report | 201 with its id, or 200 if the same report was stored before |
+| a report that stalls for 5 seconds, or takes over 30 to arrive | 408 |
 | a report that is malformed, or too large (over 4 MB or 50,000 JSON values) | 422 or 413 |
 | an Incident the Desk doesn't have, or a used report id with different content | 409 |
 | a good report, but the database can't be reached | 503 |
@@ -105,6 +110,31 @@ With auth on and `DESK_DATABASE_URL` set, the Desk stores what the On-call agent
 `uv run desk --migrate` creates or updates the tables, and is safe to run again. The migrations are the SQL files in `src/ops_desk/desk/migrations/`. Never edit one that has been applied: add the next number. The old version keeps serving while a migration runs, so it must still work afterwards.
 
 Any server that isn't on this machine must present a valid certificate for its hostname, whatever `sslmode` the connection string asks for.
+
+### Replay an Investigation
+
+Everything stored is public. Anyone can open `/replay` on the Desk, without a login, and replay each Investigation: the Incident, every tool call with its arguments and result, the agent's Remarks, the Finding and the Time to diagnose (ADR-0009).
+
+To see the pages with something in them, without any account:
+
+```bash
+uv run python -m tests.replay_demo     # then open http://127.0.0.1:8000/replay; --port picks another port
+```
+
+It stores a few Investigations in a throwaway Postgres, through a real Desk, and serves them until Ctrl-C. **They are scripted, not live runs**, and the pages say so at the top: the tools' answers are real, and the model's side is written by hand.
+
+| Address | Shows |
+|---|---|
+| `/replay` | every Investigation, newest first, 20 to a page |
+| `/replay/<id>` | one Investigation; the agent prints the id when it is stored |
+| `/replay/<id>/tool-calls/<n>` | the arguments and result of one tool call, as plain text, up to 100,000 characters |
+
+- **The pages only read.** They answer GET and HEAD, and Postgres refuses any write from them.
+- **They don't name the Scenario or its Fault**, only a number such as "Scenario 5". A new packaged Scenario needs one, in `src/ops_desk/desk/scenario_labels.py`. They don't say who reported an Investigation either, and show the agent's own errors only as fixed sentences.
+- **A new Investigation** is on its own page at once, and usually in the list within two minutes: the Desk and the browser each keep the list for one. If the Desk can't read a new list, it shows the old one for up to ten minutes more. Only the newest 10,000 Investigations have a page. Older ones answer 404.
+- **Without a database** they answer 501, and 503 while it can't be reached or too many people read at once. ADR-0009 has the limits, and what a flood can still do. The tools work either way.
+
+To take an Investigation down, delete its row from `investigations` in Neon's SQL editor. It is gone from the pages within 30 minutes.
 
 ## Investigate an Incident
 
@@ -136,7 +166,7 @@ The agent then reports the Investigation to the Desk, with or without a Finding,
 
 A report can be at most 4 MB. That is about 60 of the longest answers a tool gives, so the default of 30 tool calls always fits. A larger one isn't stored: the agent still prints it, says that the Desk answered 413, and exits with 3 if it has a Finding.
 
-The exit code is 0 for a Finding, 3 for a Finding that the Desk should have stored but didn't (the Finding is still printed, and the agent says why), 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
+The exit code is 0 for a Finding, 3 for a Finding that the Desk should have stored but didn't, or didn't confirm (the Finding is still printed, and the agent says why), 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
 
 ### Log in to a Desk
 
@@ -201,7 +231,7 @@ Both commands write their logs to stderr, one JSON object per line:
 {"time": "2026-12-31T06:44:15.276+00:00", "level": "info", "process": "desk", "scenario": "failing-disk", "logger": "ops_desk.desk.tool_log", "event": "tool call", "tool": "get_host", "outcome": "caller_error", "seconds": 0.0007, "error_type": "NotModeledError"}
 ```
 
-- **The Desk** logs each request and each tool call. A tool call's `outcome` is `ok`, `caller_error` (the caller asked for something that isn't there), `crash` or `cancelled`. A refused request (401, 403, 421 or 503) has a `reason`, such as `storage not available`. Health checks that pass aren't logged. Every line names the Scenario, so don't show the Desk's logs to whoever is being tested on it.
+- **The Desk** logs each request and each tool call. A tool call's `outcome` is `ok`, `caller_error` (the caller asked for something that isn't there), `crash` or `cancelled`. A refused request (401, 403, 421 or 503) has a `reason`, such as `storage not available`. A replay page is logged by its kind (`/replay/{investigation_id}`), not by which one it was. Health checks that pass aren't logged. Every line names the Scenario, so don't show the Desk's logs to whoever is being tested on it.
 - **The On-call agent** prints its record of the Investigation to stdout, as in the [sample](#sample-output), and never a log line. It logs only warnings by default, such as why an Investigation stopped without a Finding. To see each tool call, run `uv run oncall --log-level info 2>oncall.jsonl`. Its outcomes are `ok`, `tool_error`, `stopped` (the Desk went away or refused) and `interrupted`. When the agent can't start, it says so on stderr in plain text. So do the browser login and what became of the [report to the Desk](#store-investigations).
 - **`trace_id`** is on every line about an Investigation, except about reporting it, while [tracing](#tracing) is on, the same on both sides. The Desk also has one on its lines about any other request.
 
@@ -239,7 +269,7 @@ Tracing is off until an endpoint is set, and then costs nothing. Set these for e
 
 ## Deploy to Fly.io
 
-Every merge to `main` deploys the Desk once all the CI gates pass. The `deploy` job then checks the Desk on its public URL: that it is healthy, that it refuses callers without a valid token, and that its metadata leads to a working AuthKit. It can't call a tool there, because only a person can log in. The `image` job does call one, with auth on, against a stand-in for AuthKit.
+Every merge to `main` deploys the Desk once all the CI gates pass. The `deploy` job then checks the Desk on its public URL: that it is healthy, that it refuses callers without a valid token, that its metadata leads to a working AuthKit, and that the replay pages answer. It can't call a tool there, because only a person can log in. The `image` job does call one, with auth on, against a stand-in for AuthKit.
 
 **Not deployed yet:** the `deploy` job shows as skipped until the one-time setup below is done. After that, the MCP endpoint is `https://<app name>.fly.dev/mcp`.
 
@@ -334,6 +364,8 @@ These steps follow the WorkOS and Neon docs and haven't been tried yet.
    uv run oncall --desk https://<app name>.fly.dev/mcp --incident INC-1 --new-login
    ```
 
+6. Open `https://<app name>.fly.dev/replay`, without logging in. The Investigation is there, for everyone. Then put the address of the best one at the top of this README, in place of "Not live yet".
+
 To change the password, reset it in Neon and repeat step 4. To turn storage off, remove the secret in both places. The Investigations stay in Neon:
 
 ```bash
@@ -371,7 +403,7 @@ To turn it off, run `gh variable delete OTEL_EXPORTER_OTLP_ENDPOINT`, then `gh w
 
 `fly.toml` sets the machine size, the health check and the Scenario that is served. The idle cost target is under $10 a month (ADR-0005). The machine stops when nobody is calling, and Fly then bills only its disk, at $0.15 per GB a month. Left running all month, this size costs about $2. The first call after an idle spell waits for the machine to start.
 
-Neon's Free plan costs nothing and has 1 GB of storage. Its compute also stops when idle, after 5 minutes, and the next report wakes it. The health check never touches the database, so it can't keep it awake.
+Neon's Free plan costs nothing and has 1 GB of storage. Its compute also stops when idle, after 5 minutes, and the next report or replay page wakes it. The Desk keeps the pages it has made for a while, so that a popular link doesn't keep the database awake. The health check never touches the database, so it can't keep it awake.
 
 ## Scenarios
 

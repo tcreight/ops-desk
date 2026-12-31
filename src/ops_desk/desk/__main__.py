@@ -29,6 +29,7 @@ from ops_desk.desk.auth import (
     reachable_by_others,
 )
 from ops_desk.desk.investigation_routes import why_not_storing
+from ops_desk.desk.slow_readers import DropsSlowReaders
 from ops_desk.desk.storage_command import describe_storage, open_store, run_migrations
 from ops_desk.lab.scenario import BASE_SCENARIO, ScenarioError, load_scenario, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
@@ -248,6 +249,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         app,
         host=args.host,
         port=args.port,
+        http=DropsSlowReaders,
         timeout_graceful_shutdown=SHUTDOWN_TIMEOUT_SECONDS,
         # Keeps the logging set up above. The Desk logs its own requests
         # (request_log.py) and has no WebSockets, whose log lines would have the
