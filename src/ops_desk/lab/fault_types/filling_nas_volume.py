@@ -66,7 +66,7 @@ class FillingNasVolume:
             return (
                 f"host '{target}' is a {host.role}; a {self.name} Fault needs a host that is a nas"
             )
-        return f"no host named '{target}' in this Scenario; a {self.name} Fault needs a host"
+        return f"no host named '{target}' in this Scenario; a {self.name} Fault needs a NAS"
 
     def symptoms(self, site: FaultSite) -> Symptoms:
         rng = site.rng

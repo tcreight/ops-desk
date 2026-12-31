@@ -7,6 +7,7 @@ environment variables, which stand in for the flags of the same name.
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import re
 import sys
@@ -18,6 +19,7 @@ from urllib.parse import urlsplit
 
 import uvicorn
 
+from ops_desk import logs
 from ops_desk.desk.app import create_app
 from ops_desk.desk.auth import AuthMode, AuthSettings, AuthSettingsError, choose_auth
 from ops_desk.lab.scenario import BASE_SCENARIO, ScenarioError, load_scenario, packaged_scenarios
@@ -43,6 +45,7 @@ class DeskArgs:
     auth: AuthSettings | None
     # Check the settings and stop.
     check: bool = False
+    log_level: int = logging.INFO
 
 
 def _scenario(value: str) -> Path | Traversable:
@@ -128,6 +131,7 @@ def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
     parser.add_argument(
         "--check", action="store_true", help="check the settings and stop, without serving"
     )
+    logs.add_level_option(parser, "DESK_LOG_LEVEL", default="info")
     namespace = parser.parse_args(argv)
     # argparse hands back untyped attributes; copy them into a typed record.
     scenario: Path | Traversable | None = namespace.scenario
@@ -159,6 +163,7 @@ def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
         allowed_hosts=allowed_hosts,
         auth=auth,
         check=bool(namespace.check),
+        log_level=int(namespace.log_level),
     )
 
 
@@ -178,9 +183,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     except ScenarioError as error:
         sys.stderr.write(f"{error}\n")
         raise SystemExit(2) from error
-    sys.stderr.write(f"{_describe_auth(args.auth)}\n")
     if args.check:
+        sys.stderr.write(f"{_describe_auth(args.auth)}\n")
         return
+    # Up to here the command answers whoever ran it, in plain text. From here on
+    # it is a service, and everything it writes is a log line.
+    logs.configure("desk", args.log_level, scenario=scenario.name)
+    logs.get_logger("ops_desk.desk").log(
+        logging.INFO if args.auth else logging.WARNING,
+        "desk starting",
+        host=args.host,
+        port=args.port,
+        auth="required" if args.auth else "off",
+        # The number of users, not who they are.
+        allowed_users=len(args.auth.allowed_users) if args.auth else None,
+    )
     # The Simulated lab is the only backend (ADR-0001). The Desk serves the
     # Scenario it was started with, and only that one.
     app = create_app(SimulatedLab(scenario), allowed_hosts=args.allowed_hosts, auth=args.auth)
@@ -189,6 +206,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         host=args.host,
         port=args.port,
         timeout_graceful_shutdown=SHUTDOWN_TIMEOUT_SECONDS,
+        # Keeps the logging set up above. The Desk logs its own requests
+        # (request_log.py) and has no WebSockets, whose log lines would have the
+        # query string.
+        log_config=None,
+        access_log=False,
+        ws="none",
     )
 
 

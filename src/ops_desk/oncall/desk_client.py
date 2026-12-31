@@ -11,7 +11,7 @@ from typing import Any, Protocol, cast
 from mcp import Client
 from mcp.client.oauth import OAuthError
 from mcp.shared.exceptions import ConnectionClosedError, MCPError, RequestTimeoutError
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp.types import INVALID_PARAMS, CallToolResult, TextContent, Tool
 
 from ops_desk.oncall.desk_login import DeskLogin
 from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
@@ -35,7 +35,8 @@ class DeskTools(Protocol):
     async def call(self, name: str, arguments: Mapping[str, Any]) -> ToolOutcome:
         """Call one tool. A tool error is an outcome, not an exception.
 
-        Raises `InvestigationStoppedError` if the Desk stops answering.
+        Raises `InvestigationStoppedError` if the Desk stops answering or
+        starts refusing.
         """
         ...
 
@@ -86,7 +87,15 @@ class DeskConnection:
                 f"the login to the Desk at {self._url} stopped working during {name}: {reason}"
             ) from error
         except MCPError as error:
-            return ToolOutcome(str(error), True)
+            if error.code == INVALID_PARAMS:
+                # About the arguments, so the model can put it right.
+                return ToolOutcome(str(error), True)
+            # The Desk, or something in front of it, refused the request or broke.
+            # Going on would end in a Finding on partial evidence.
+            reason = _refusal(self._url, self._login, error) or (
+                f"the Desk at {self._url} stopped working: {error}"
+            )
+            raise InvestigationStoppedError(f"{reason} (during {name})") from error
         return ToolOutcome(_text_of(result), bool(result.is_error))
 
 
@@ -135,16 +144,22 @@ def _cannot_connect(url: str, login: DeskLogin | None, error: Exception) -> Cann
         reason = login.explain(cause) if login else str(cause)
         return CannotInvestigateError(f"can't log in to the Desk at {url}: {reason}")
     if isinstance(cause, MCPError):
-        # Set if the Desk was reached and said no: it puts the HTTP status here.
-        data = cast(object, cause.data)
-        status = cast(dict[str, Any], data).get("status") if isinstance(data, dict) else None
-        if status == 403 and login is not None:
-            return CannotInvestigateError(
-                f"the Desk at {url} refused this login: {cause.message} {login.after_refusal()}"
-            )
-        if status is not None:
-            return CannotInvestigateError(f"the Desk at {url} refused: {cause.message}")
+        refusal = _refusal(url, login, cause)
+        if refusal is not None:
+            return CannotInvestigateError(refusal)
     return CannotInvestigateError(f"can't reach a Desk at {url}: {cause}")
+
+
+def _refusal(url: str, login: DeskLogin | None, error: MCPError) -> str | None:
+    """What to tell the person if the Desk was reached and said no, or else None."""
+    # The Desk puts the HTTP status here, and only when it refuses.
+    data = cast(object, error.data)
+    status = cast(dict[str, Any], data).get("status") if isinstance(data, dict) else None
+    if status is None:
+        return None
+    if status == 403 and login is not None:
+        return f"the Desk at {url} refused this login: {error.message} {login.after_refusal()}"
+    return f"the Desk at {url} refused: {error.message}"
 
 
 def _text_of(result: CallToolResult) -> str:

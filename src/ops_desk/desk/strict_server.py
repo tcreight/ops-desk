@@ -14,9 +14,11 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, InputRequiredResult, Tool
 
+from ops_desk.desk.tool_log import logged_tool_call
+
 
 class StrictMCPServer(MCPServer[Any]):
-    """An `MCPServer` where every tool accepts its declared arguments only."""
+    """An `MCPServer` that logs each call and accepts only a tool's declared arguments."""
 
     async def list_tools(self) -> list[Tool]:
         # Say so in the schema too, so a client can catch the mistake itself.
@@ -30,11 +32,12 @@ class StrictMCPServer(MCPServer[Any]):
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
     ) -> CallToolResult | InputRequiredResult:
-        for tool in await self.list_tools():
-            if tool.name == name:
+        tool = next((tool for tool in await self.list_tools() if tool.name == name), None)
+        with logged_tool_call(tool.name if tool else None):
+            if tool is not None:
                 _refuse_undeclared(tool, arguments)
-        # An unknown tool name falls through to the SDK's own error.
-        return await super().call_tool(name, arguments, context)
+            # An unknown tool name falls through to the SDK's own error.
+            return await super().call_tool(name, arguments, context)
 
 
 def _refuse_undeclared(tool: Tool, arguments: dict[str, Any]) -> None:

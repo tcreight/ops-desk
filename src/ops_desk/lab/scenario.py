@@ -502,7 +502,7 @@ class _Builder:
                 self.problems.append(f"faults[{index}].target: {problem}")
             elif fault in seen:
                 self.problems.append(
-                    f"faults[{index}]: '{fault.target}' already has a {fault.type} Fault"
+                    f"faults[{index}]: '{fault.target}' already has a Fault of type {fault.type}"
                 )
             seen.add(fault)
 

@@ -432,7 +432,8 @@ def test_filling_nas_volume_is_a_registered_fault_type() -> None:
     assert isinstance(KNOWN_FAULT_TYPES[fault_type.name], FillingNasVolume)
 
 
-@pytest.mark.parametrize("seed", range(50))
+# In 100 and 231 a copy would end just as the volume fills, but for `_LAST_COPY`.
+@pytest.mark.parametrize("seed", [*range(50), 100, 231])
 def test_a_filling_volumes_usage_writes_and_log_agree(tmp_path: Path, seed: int) -> None:
     lab, well = lab_from(tmp_path, FILLING, seed=seed), lab_from(tmp_path, "", seed=seed)
     samples = lab.history.timeline.samples
