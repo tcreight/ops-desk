@@ -19,7 +19,7 @@ from ops_desk.desk.history_tools import add_history_tools
 from ops_desk.desk.strict_server import StrictMCPServer
 from ops_desk.lab.backend import LabBackend
 from ops_desk.lab.errors import NotModeledError
-from ops_desk.lab.models import Container, Gpu, Host
+from ops_desk.lab.models import Container, GpuStatus, Host
 
 # Shared by every Desk tool. `open_world_hint=False`: the tools see only the
 # Lab, never the wider internet.
@@ -88,7 +88,7 @@ def build_mcp_server(lab: LabBackend) -> MCPServer:
     @server.tool(annotations=READ_ONLY)
     def get_gpu_status(
         host: Annotated[str, Field(description="The name of the host the GPUs are in.")],
-    ) -> list[Gpu]:
+    ) -> list[GpuStatus]:
         """Get the current status of every GPU in one host.
 
         Each GPU has its temperature, clock speed, utilization and memory use,

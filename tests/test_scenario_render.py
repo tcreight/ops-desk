@@ -69,9 +69,10 @@ def test_render_has_the_scenario_header_and_the_lab(changed: Path) -> None:
 
 
 def test_render_shows_the_gpus() -> None:
-    (gpu,) = json.loads(render(SimulatedLab(load_scenario(BASE_SCENARIO))))["gpus"]
-    assert gpu["host"] == "gpu-1"
-    assert gpu["temperature_c"] == 64
+    # What get_gpu_status serves: the readings too, not just the hardware.
+    lab = SimulatedLab(load_scenario(BASE_SCENARIO))
+    (gpu,) = json.loads(render(lab))["gpus"]
+    assert gpu == lab.get_gpu_status("gpu-1")[0].model_dump(mode="json")
 
 
 def test_render_shows_the_generated_state_not_the_file(changed: Path) -> None:
@@ -140,3 +141,11 @@ def test_render_does_not_depend_on_hash_randomization(changed: Path) -> None:
     second = _render_in_a_new_process(str(changed), "2")
     assert first == second
     assert first == render_file(changed)
+
+
+@pytest.mark.parametrize("name", ["throttled-gpu", "false-alarm"])
+def test_a_packaged_scenario_renders_the_same_in_every_process(name: str) -> None:
+    path = str(SCENARIOS / f"{name}.yaml")
+    committed = (SCENARIOS / f"{name}.render.json").read_text()
+    assert _render_in_a_new_process(path, "1") == committed
+    assert _render_in_a_new_process(path, "2") == committed

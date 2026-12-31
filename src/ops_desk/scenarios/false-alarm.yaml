@@ -1,0 +1,10 @@
+# No Fault: "nothing is wrong" is the correct Finding. The Incident is true, and
+# it is the same kind of symptom a failing disk leaves, but it is harmless. The
+# healthy history generated from this seed gives nas-1 a few old reallocated
+# sectors. The count never moves, no sector is pending, latency is normal and
+# nothing logs an error. It fires when smartd's routine check runs.
+name: false-alarm
+seed: 31
+lab_clock: 2026-12-01T03:00:00Z
+incidents:
+  - {id: INC-1, summary: nas-1 disk has 3 reallocated sectors, fired_at: 2026-12-01T00:47:31Z, subject: nas-1}

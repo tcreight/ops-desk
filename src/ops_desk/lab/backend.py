@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
-from ops_desk.lab.models import Container, Gpu, Host, Incident
+from ops_desk.lab.models import Container, GpuStatus, Host, Incident
 from ops_desk.lab.telemetry import LogSearchResult, MetricSeries
 
 
@@ -36,8 +36,12 @@ class LabBackend(Protocol):
         """The container called `name`."""
         ...
 
-    def get_gpu_status(self, host: str) -> tuple[Gpu, ...]:
-        """Every GPU in `host`. A host with no GPU raises too."""
+    def get_gpu_status(self, host: str) -> tuple[GpuStatus, ...]:
+        """Every GPU in `host`, with its readings at the Lab clock.
+
+        Each reading is the last sample of that GPU's metric series. A host with
+        no GPU raises too.
+        """
         ...
 
     def get_metric_series(

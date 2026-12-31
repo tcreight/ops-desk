@@ -15,7 +15,7 @@ from mcp.types import CallToolResult, TextContent
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES
 from ops_desk.lab.scenario import SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
-from ops_desk.lab.telemetry import CONTAINER_METRICS, HOST_METRICS
+from ops_desk.lab.telemetry import CONTAINER_METRICS, GPU_METRICS, HOST_METRICS
 from tests.test_desk_mcp import running_desk
 
 pytestmark = pytest.mark.anyio
@@ -104,6 +104,11 @@ CPU = {"subject": "pve-1", "metric": "cpu_usage_percent"}
 FAILING_CALLS: list[tuple[str, dict[str, Any], str]] = [
     ("get_metric_series", {**CPU, "subject": "pve-9"}, "'pve-9' is not modeled"),
     ("get_metric_series", {**CPU, "metric": "uptime"}, "metric 'uptime' is not modeled"),
+    (
+        "get_metric_series",
+        {**CPU, "metric": "gpu_clock_mhz"},
+        "metric 'gpu_clock_mhz' is not modeled for 'pve-1'",
+    ),
     ("get_metric_series", {**CPU, "end": "2026-12-01T03:00:01Z"}, "after the Lab clock"),
     ("get_metric_series", {**CPU, "start": "2026-11-01T00:00:00Z"}, "before the history begins"),
     (
@@ -150,7 +155,8 @@ def _every_call(lab: SimulatedLab) -> list[Call]:
         # Most hosts have no GPU, so this covers that error too.
         calls += [("get_host", {"name": host.name}), ("get_gpu_status", {"host": host.name})]
     calls += [("get_container", {"name": container.name}) for container in lab.rack.containers]
-    subjects = [(host.name, HOST_METRICS) for host in lab.rack.hosts]
+    # GPU metrics of every host, so the error for a host with no GPU is covered too.
+    subjects = [(host.name, {**HOST_METRICS, **GPU_METRICS}) for host in lab.rack.hosts]
     subjects += [(container.name, CONTAINER_METRICS) for container in lab.rack.containers]
     for subject, metrics in subjects:
         calls.append(("search_logs", {"subject": subject}))
@@ -211,6 +217,40 @@ async def test_no_response_reveals_the_fault_and_every_response_repeats(
         assert _leaks(text, lab) == []
     for call, text in zip(calls, first, strict=True):
         assert _leaks(text, lab) == [], call
+
+
+async def test_a_scenario_with_no_faults_serves_every_tool() -> None:
+    lab = SimulatedLab(load_scenario(SCENARIOS / "false-alarm.yaml"))
+    assert lab.scenario.faults == ()
+    async with running_desk(lab) as url, Client(url) as client:
+        listing = await client.list_tools()
+        answered = {
+            tool
+            for tool, arguments in _every_call(lab)
+            if not (await client.call_tool(tool, arguments)).is_error
+        }
+    assert answered == {tool.name for tool in listing.tools}
+
+
+async def test_the_gpu_tools_show_the_symptoms_and_agree() -> None:
+    lab = SimulatedLab(load_scenario(SCENARIOS / "throttled-gpu.yaml"))
+    async with running_desk(lab) as url, Client(url) as client:
+        (gpu,) = content(await client.call_tool("get_gpu_status", {"host": "gpu-1"}))["result"]
+        last: dict[str, float] = {}
+        for metric in GPU_METRICS:
+            series = content(
+                await client.call_tool("get_metric_series", {"subject": "gpu-1", "metric": metric})
+            )
+            last[metric] = series["points"][-1]["value"]
+    assert gpu["temperature_c"] >= gpu["throttle_temperature_c"] - 2
+    assert gpu["clock_mhz"] < gpu["max_clock_mhz"] * 0.7
+    assert gpu["utilization_percent"] > 90
+    assert last == {
+        "gpu_temperature_c": gpu["temperature_c"],
+        "gpu_clock_mhz": gpu["clock_mhz"],
+        "gpu_utilization_percent": gpu["utilization_percent"],
+        "gpu_memory_used_gib": gpu["memory_used_gib"],
+    }
 
 
 async def test_the_tool_list_is_the_same_with_and_without_a_fault(client: Client) -> None:
