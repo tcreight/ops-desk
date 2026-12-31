@@ -10,7 +10,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from ops_desk import logs
+from ops_desk import logs, tracing
 from ops_desk.oncall.claude import ClaudeModel, api_key_from
 from ops_desk.oncall.config import (
     DEFAULT_DESK_URL,
@@ -156,10 +156,12 @@ def _print(investigation: Investigation) -> None:
         os.close(devnull)
 
 
+@tracing.flushed_at_the_end()
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
-    # To stderr. Stdout has the Finding and Time to diagnose, and nothing else.
+    # To stderr. Stdout has the record of the Investigation, and nothing else.
     logs.configure("oncall", args.log_level)
+    tracing.configure("oncall")
     try:
         investigation = _run(args)
         _print(investigation)

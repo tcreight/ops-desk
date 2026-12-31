@@ -18,7 +18,7 @@ ban-relative-imports = "all"
 # Known limits, accepted because this guards against accidental coupling, not
 # a deliberate bypass (code review covers that): ruff can't see a call to the
 # bare builtin `__import__`, importlib's lower-level loaders, or an indirect
-# import through a shared module. There is one shared module, `ops_desk.logs`,
-# so tests/test_import_boundary.py also imports the agent and checks that no part
-# of the Desk or the Lab came with it.
+# import through a shared module. The shared modules are `ops_desk.logs` and
+# `ops_desk.tracing`, so tests/test_import_boundary.py also imports the agent and
+# checks that no part of the Desk or the Lab came with it.
 "importlib.import_module".msg = "No dynamic imports in the On-call agent: they can bypass the ADR-0004 boundary."

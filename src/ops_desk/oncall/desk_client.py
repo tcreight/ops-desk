@@ -16,6 +16,7 @@ from mcp.types import INVALID_PARAMS, CallToolResult, TextContent, Tool
 from ops_desk.oncall.desk_login import DeskLogin
 from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
 from ops_desk.oncall.model import ToolSpec
+from ops_desk.oncall.send_traceparent import with_traceparent
 
 READ_TIMEOUT_SECONDS = 30
 
@@ -106,7 +107,7 @@ async def connect_to_desk(
     """Connect to the Desk whose MCP endpoint is `url`, logging in if it asks for that."""
     client = Client(
         url,
-        auth=login.auth if login is not None else None,
+        auth=with_traceparent(login.auth if login is not None else None),
         read_timeout_seconds=READ_TIMEOUT_SECONDS,
         # A dropped request raises where it happened, so the Investigation so
         # far can still be recorded.

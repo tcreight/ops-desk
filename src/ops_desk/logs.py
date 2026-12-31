@@ -61,6 +61,7 @@ FIELDS = frozenset(
         "port",
         "auth",
         "allowed_users",
+        "tracing",
         # The On-call agent
         "model",
         "tool_calls",
@@ -79,6 +80,8 @@ LEVELS = {
 
 _EVENT = re.compile(r"[a-z][a-z ]{0,60}")
 _LONGEST_VALUE = 200
+# The event of a library line whose message was put together at run time.
+_LEFT_OUT = "library message"
 _MOST_FRAMES = 20
 _MOST_EXCEPTIONS = 8
 
@@ -112,17 +115,21 @@ def get_logger(name: str) -> BoundLogger:
 
 
 @contextmanager
-def use_trace_id(trace_id: str) -> Generator[None]:
+def use_trace_id(trace_id: str, *, and_after_a_crash: bool = False) -> Generator[None]:
     """Put `trace_id` on every line logged inside, libraries' lines included.
 
-    This is the one place that sets it. Nothing does yet; OpenTelemetry will (#13).
-    Tasks and worker threads started inside get it too.
+    This is the one place that sets it. Tasks and worker threads started inside get
+    it too. With `and_after_a_crash`, an exception leaves it set, for whoever logs
+    that exception further out. Only for a task that ends right after.
     """
     token = _trace_id.set(trace_id)
     try:
         yield
-    finally:
-        _trace_id.reset(token)
+    except BaseException:
+        if not and_after_a_crash:
+            _trace_id.reset(token)
+        raise
+    _trace_id.reset(token)
 
 
 def add_level_option(parser: argparse.ArgumentParser, variable: str, default: str) -> None:
@@ -276,7 +283,12 @@ class _Line:
         if (trace_id := _trace_id.get()) is not None:
             line["trace_id"] = _safe_value(trace_id)
         line |= _our_parts(given) if given["_from_structlog"] else _library_parts(record)
-        if (error := _exception_in(given)) is not None:
+        error = _exception_in(given)
+        if error is None and line["event"] == _LEFT_OUT:
+            # Often a traceback made into text, as when the Desk fails to start.
+            # The exception is then still being handled.
+            error = sys.exc_info()[1]
+        if error is not None:
             line["exception"] = _describe(error)
         return line
 
@@ -307,7 +319,7 @@ def _library_parts(record: logging.LogRecord) -> dict[str, object]:
     message: object = record.msg
     fixed = isinstance(message, str) and _is_in_source(message, record.pathname)
     return {
-        "event": message if fixed else "library message",
+        "event": message if fixed else _LEFT_OUT,
         # Where to read what the message says.
         "where": f"{_short(record.pathname)}:{record.lineno}",
     }
@@ -362,7 +374,9 @@ def _describe(error: BaseException | None, depth: int = 0) -> list[dict[str, obj
                 _describe(inner, depth + 1) for inner in group.exceptions[:_MOST_EXCEPTIONS]
             ]
         chain.append(described)
-        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+        # Also where `raise ... from None` hides it. The HTTP library does that, and
+        # what it hides is whether a connection was refused, or DNS or TLS failed.
+        error = error.__cause__ or error.__context__
     return chain
 
 

@@ -9,11 +9,15 @@ from typing import Any
 
 import httpx2
 import pytest
+import uvicorn
 from mcp import Client
 from mcp.client.oauth import BearerAuth
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn.lifespan.on import LifespanOn
 
 from ops_desk import logs
+from ops_desk.desk.access_tokens import RefusedError, SigningKeys
 from ops_desk.desk.app import create_app
 from ops_desk.desk.tool_log import logged_tool_call
 from ops_desk.lab.models import Host
@@ -134,6 +138,38 @@ async def test_a_trace_id_set_around_the_request_reaches_the_tool_call(
     lines = log_lines(capsys.readouterr().err)
     assert {"request", "tool call"} <= {line["event"] for line in lines}
     assert {line.get("trace_id") for line in lines} == {"trace-1"}
+
+
+# --- Starting and fetching keys ----------------------------------------------------------------------
+
+
+async def test_a_desk_that_fails_to_start_says_with_what(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_: object) -> None:
+        raise RuntimeError("postgresql://desk:hunter2@db.example")
+
+    monkeypatch.setattr(StreamableHTTPSessionManager, "run", fail)
+    # The part of uvicorn that starts an app. The whole server would exit.
+    lifespan = LifespanOn(uvicorn.Config(create_app(failing_disk()), log_config=None))
+    await lifespan.startup()
+    assert lifespan.should_exit
+    captured = capsys.readouterr().err
+    assert "hunter2" not in captured
+    (line,) = [line for line in log_lines(captured) if "exception" in line]
+    assert line["level"] == "error"
+    assert line["exception"][0]["type"] == "builtins.RuntimeError"
+
+
+async def test_a_failed_key_fetch_says_what_kind_of_failure_it_was(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The HTTP library reports all of them as a ConnectError.
+    with pytest.raises(RefusedError):
+        await SigningKeys(f"http://127.0.0.1:{free_port()}/oauth2/jwks").get("any")
+    (line,) = logged(capsys, "signing keys not fetched")
+    assert line["error_type"] == "ConnectError"
+    assert "ECONNREFUSED" in [error.get("errno") for error in line["exception"]]
 
 
 # --- Requests -------------------------------------------------------------------------------------

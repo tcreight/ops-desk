@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -34,3 +35,16 @@ def test_only_main_deploys_by_a_merge_or_by_hand(workflow: dict[Any, Any]) -> No
         "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
         " && github.ref == 'refs/heads/main' && vars.FLY_APP != ''"
     )
+
+
+def test_only_the_step_that_gives_fly_the_tracing_key_has_it(workflow: dict[Any, Any]) -> None:
+    secret = "secrets.OTEL_EXPORTER_OTLP_HEADERS"
+    jobs = workflow["jobs"]
+    assert [name for name, job in jobs.items() if secret in json.dumps(job)] == ["deploy"]
+    deploy = jobs["deploy"]
+    assert secret not in json.dumps(deploy["env"])
+    (holder,) = [step for step in deploy["steps"] if secret in json.dumps(step)]
+    assert holder["name"] == "Give Fly the tracing key"
+    # Through the environment, never written into the script itself.
+    assert secret not in holder["run"]
+    assert "--env OTEL_EXPORTER_OTLP_HEADERS" not in json.dumps(deploy["steps"])

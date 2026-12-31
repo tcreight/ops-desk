@@ -183,6 +183,8 @@ jobs:
       DESK_AUTH_ISSUER: ${{ vars.DESK_AUTH_ISSUER }}
       DESK_ALLOWED_USERS: ${{ secrets.DESK_ALLOWED_USERS }}
       DESK_PUBLIC_URL: https://${{ vars.FLY_APP }}.fly.dev
+      # Where the Desk sends its traces (README, "Turn on tracing"). Empty is off.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,6 +203,20 @@ jobs:
             echo "::warning::DESK_AUTH is off: this deploys a Desk that anyone can use."
           fi
       - uses: ./.github/actions/install-flyctl
+      # The key for that. A Fly secret and not `--env`, which anyone who can see the
+      # app's configuration could read. Over stdin, so it is on no command line.
+      # --stage: the deploy below applies it.
+      - name: Give Fly the tracing key
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          OTEL_EXPORTER_OTLP_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+        run: |
+          if [ -z "$OTEL_EXPORTER_OTLP_HEADERS" ]; then
+            echo "OTEL_EXPORTER_OTLP_HEADERS is not set here, so what Fly has stays as it is."
+            exit 0
+          fi
+          printf 'OTEL_EXPORTER_OTLP_HEADERS=%s\n' "$OTEL_EXPORTER_OTLP_HEADERS" \
+            | "$RUNNER_TEMP/flyctl" secrets import --stage --app "$FLY_APP"
       # --ha=false: one machine. The Desk is stateless and scales to zero, so a
       # standby would add cost and nothing else.
       - name: Deploy
@@ -212,7 +228,8 @@ jobs:
             --env "DESK_PUBLIC_URL=$DESK_PUBLIC_URL" \
             --env "DESK_AUTH=$DESK_AUTH" \
             --env "DESK_AUTH_ISSUER=$DESK_AUTH_ISSUER" \
-            --env "DESK_ALLOWED_USERS=$DESK_ALLOWED_USERS"
+            --env "DESK_ALLOWED_USERS=$DESK_ALLOWED_USERS" \
+            --env "OTEL_EXPORTER_OTLP_ENDPOINT=$OTEL_EXPORTER_OTLP_ENDPOINT"
       # Also wakes the machine if it was scaled to zero. With auth on it can't
       # call a tool, because only a person can log in: see tools/desk_smoke.py.
       - name: Check the deployed Desk

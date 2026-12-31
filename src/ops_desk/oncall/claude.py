@@ -73,7 +73,13 @@ class ClaudeModel:
         http_client: anthropic.DefaultAsyncHttpxClient | None = None,
     ) -> None:
         self._name = name
-        self._client = anthropic.AsyncAnthropic(api_key=api_key, http_client=http_client)
+        self._client = anthropic.AsyncAnthropic(
+            api_key=api_key,
+            http_client=http_client,
+            # Its spans can hold whole prompts. The agent makes its own
+            # (investigation_trace.py), and Anthropic has no use for their IDs.
+            open_telemetry={"traces": False, "propagation": False},
+        )
 
     async def __aenter__(self) -> Self:
         return self

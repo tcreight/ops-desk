@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import AsyncIterator
 
+import httpx2
 import pytest
 
 from ops_desk.lab.scenario import SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 from ops_desk.oncall import cli
+from ops_desk.oncall.claude import ClaudeModel
 from ops_desk.oncall.desk_client import DeskConnection, ToolOutcome
 from ops_desk.oncall.errors import InvestigationStoppedError
 from tests.helpers import log_lines, running_desk
 from tests.scripted_model import SAMPLE_SCRIPT, ScriptedModel, asks, concludes
-from tests.test_oncall_claude import FAKE_KEY
+from tests.test_oncall_claude import FAKE_KEY, client_answering
 from tests.test_oncall_cli import oncall, use_script
 
 pytestmark = pytest.mark.anyio
@@ -90,13 +93,35 @@ async def test_a_failed_call_says_how_it_failed(
     # The model could call a tool anything.
     assert "made-up" not in error
     lines = [line for line in log_lines(error) if line["logger"].startswith("ops_desk.oncall")]
-    assert [(line.get("tool"), line["outcome"], line["level"]) for line in lines] == [
+    assert [(line.get("tool"), line.get("outcome"), line["level"]) for line in lines] == [
         ("get_incident", "ok", "info"),
         ("get_host", "tool_error", "info"),
         ("(unknown)", "tool_error", "info"),
         ("list_hosts", "stopped", "warning"),
+        (None, None, "warning"),
         (None, "no_finding", "info"),
     ]
+
+
+@pytest.mark.parametrize(("status", "cause"), [(400, "BadRequestError"), (529, "OverloadedError")])
+async def test_why_an_investigation_stopped_shows_by_default(
+    status: int,
+    cause: str,
+    desk_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Skip the SDK's own waits between retries.
+    monkeypatch.setattr("anthropic._base_client.INITIAL_RETRY_DELAY", 0)
+    body = {"type": "error", "error": {"type": "some_error", "message": "a reason"}}
+    http_client = client_answering(lambda _: httpx2.Response(status, json=body))
+    monkeypatch.setattr(cli, "ClaudeModel", functools.partial(ClaudeModel, http_client=http_client))
+    assert await oncall("--desk", desk_url) == 1
+    error = capsys.readouterr().err
+    assert "a reason" not in error
+    (line,) = [line for line in log_lines(error) if line["logger"].startswith("ops_desk.oncall")]
+    assert (line["level"], line["event"]) == ("warning", "investigation stopped")
+    assert line["error_type"] == cause
 
 
 async def test_run_without_its_cli_the_agent_writes_nothing_to_stdout(
