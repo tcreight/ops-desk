@@ -1,7 +1,7 @@
 # The Desk's image (ADR-0005). It serves a packaged Scenario over MCP on 8000.
 #
 #   docker build -t ops-desk .
-#   docker run --rm -p 8000:8000 ops-desk --scenario failing-disk
+#   docker run --rm -p 127.0.0.1:8000:8000 -e DESK_AUTH=off ops-desk --scenario failing-disk
 #
 # Base images are pinned by digest. To bump one, change the tag and the digest
 # together.
@@ -36,5 +36,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 USER 10001
 EXPOSE 8000
+# 0.0.0.0 is the only way into a container, and it means the Desk won't start
+# until it is told who may use it, or DESK_AUTH=off.
 # Exec form: the Desk itself receives SIGTERM, with no shell in between.
 ENTRYPOINT ["desk", "--host", "0.0.0.0", "--port", "8000"]

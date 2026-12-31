@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import io
 import os
 import signal
+import subprocess
+import sys
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -198,7 +201,7 @@ def test_ctrl_c_before_the_incident_is_read_is_one_line(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     @asynccontextmanager
-    async def never_connects(url: str) -> AsyncGenerator[None]:
+    async def never_connects(url: str, login: object) -> AsyncGenerator[None]:
         interrupt_in(0.1)
         await anyio.sleep(30)
         yield
@@ -241,6 +244,71 @@ async def test_ctrl_c_while_printing_still_prints_the_whole_record_once(
     # A second Ctrl-C means it: stop, but still without a traceback.
     assert printed_in_full == (1 if interrupts == 1 else 0)
     assert capsys.readouterr().err == ("" if interrupts == 1 else "oncall: interrupted\n")
+
+
+@pytest.mark.parametrize("interrupts", [1, 2])
+def test_ctrl_c_while_connections_close_still_prints_the_finding(
+    interrupts: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    @asynccontextmanager
+    async def slow_to_close(name: str, api_key: str) -> AsyncGenerator[ScriptedModel]:
+        yield ScriptedModel(SAMPLE_SCRIPT)
+        interrupt_in(0.1)
+        try:
+            await anyio.sleep(30)
+        except asyncio.CancelledError:
+            if interrupts == 1:
+                raise
+            interrupt_in(0.1)
+            await anyio.sleep(30)
+
+    monkeypatch.setattr(cli, "ClaudeModel", slow_to_close)
+    with desk_in_a_thread() as url:
+        cli.main(["--desk", url])
+    captured = capsys.readouterr()
+    assert "The disk sda in pve-3 is failing." in captured.out
+    assert captured.out.count("# Time to diagnose") == 1
+    assert captured.err == ""
+
+
+async def test_an_error_while_connections_close_still_prints_the_finding(
+    desk_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    @asynccontextmanager
+    async def fails_to_close(name: str, api_key: str) -> AsyncGenerator[ScriptedModel]:
+        yield ScriptedModel(SAMPLE_SCRIPT)
+        raise OSError("connection reset")
+
+    monkeypatch.setattr(cli, "ClaudeModel", fails_to_close)
+    assert await oncall("--desk", desk_url) == 0
+    assert "The disk sda in pve-3 is failing." in capsys.readouterr().out
+
+
+async def test_a_reader_that_stops_early_is_not_an_error(desk_url: str) -> None:
+    # A real process and pipe: Python also writes to stdout as it exits.
+    script = (
+        "import sys; from contextlib import asynccontextmanager;"
+        "from ops_desk.oncall import cli; from tests.scripted_model import *\n"
+        "@asynccontextmanager\n"
+        "async def build(name, api_key): yield ScriptedModel(SAMPLE_SCRIPT)\n"
+        "cli.ClaudeModel = build\n"
+        "sys.stdin.read()\n"
+        "cli.main(sys.argv[1:])"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, "--desk", desk_url],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=Path(__file__).parents[1],
+    )
+    assert process.stdout is not None
+    # Closed before the agent gets to print, which makes the first write fail.
+    process.stdout.close()
+    process.stdout = None
+    _, error = await anyio.to_thread.run_sync(functools.partial(process.communicate, b"", 60))
+    assert error == b""
+    assert process.returncode == 0
 
 
 # --- Not starting at all: exit 2, one line on stderr, no model call -----------

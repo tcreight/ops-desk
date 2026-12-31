@@ -271,6 +271,28 @@ async def test_fields_and_blocks_the_agent_does_not_know_are_ignored() -> None:
     assert turn.cut_short is None
 
 
+async def test_a_field_that_is_not_sent_back_is_not_checked() -> None:
+    # The SDK turns this one's date into a datetime, which json can't write.
+    container = {"id": "container_1", "expires_at": "2026-12-30T12:00:00Z", "skills": None}
+    turn = await Api(message(text("{}"), container=container)).start().send(text="investigate")
+    assert turn.text == "{}"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("9" * 5000, id="a-number-too-long-to-read"),
+        pytest.param("[" * 200_000 + "]" * 200_000, id="nested-too-deep-to-read"),
+        pytest.param("[" * 2000 + "]" * 2000, id="nested-too-deep-to-send-back"),
+    ],
+)
+async def test_json_made_to_break_the_parser_is_a_failure_not_a_crash(value: str) -> None:
+    body = json.dumps(message({**TOOL_USE, "input": {"a": "HERE"}})).replace('"HERE"', value)
+    json_type = {"content-type": "application/json"}
+    failure = await failure_from(lambda _: httpx2.Response(200, content=body, headers=json_type))
+    assert failure == "the model API sent a response the agent can't read"
+
+
 async def test_the_models_connections_are_closed() -> None:
     http_client = client_answering(lambda _: httpx2.Response(200))
     async with ClaudeModel("claude-sonnet-5-5", FAKE_KEY, http_client):

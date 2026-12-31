@@ -14,10 +14,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import uvicorn
 
 from ops_desk.desk.app import create_app
+from ops_desk.desk.auth import AuthMode, AuthSettings, AuthSettingsError, choose_auth
 from ops_desk.lab.scenario import BASE_SCENARIO, ScenarioError, load_scenario, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
 
@@ -37,6 +39,10 @@ class DeskArgs:
     scenario: Path | Traversable | None
     # Public hostnames the Desk is reached by, besides localhost.
     allowed_hosts: tuple[str, ...]
+    # None means anyone who can reach the Desk may use it.
+    auth: AuthSettings | None
+    # Check the settings and stop.
+    check: bool = False
 
 
 def _scenario(value: str) -> Path | Traversable:
@@ -55,13 +61,17 @@ def _scenario(value: str) -> Path | Traversable:
 
 def _allowed_hosts(value: str) -> tuple[str, ...]:
     """Comma-separated hostnames. Refuses one that could never match a Host header."""
-    hosts = tuple(host.strip() for host in value.split(",") if host.strip())
+    hosts = _comma_separated(value)
     for host in hosts:
         if not _ALLOWED_HOST.fullmatch(host):
             raise argparse.ArgumentTypeError(
                 f"{host!r} is not a hostname, such as desk.example or desk.example:8000"
             )
     return hosts
+
+
+def _comma_separated(value: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in value.split(",") if item.strip())
 
 
 def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
@@ -90,16 +100,73 @@ def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
         help="comma-separated public hostnames clients reach the Desk by, besides"
         " localhost (default: $DESK_ALLOWED_HOSTS)",
     )
+    parser.add_argument(
+        "--auth",
+        choices=("required", "off"),
+        default=os.environ.get("DESK_AUTH") or None,
+        help="'off' serves anyone who can reach the Desk. Needed only to serve other machines"
+        " without auth: a Desk that listens on this machine alone needs none"
+        " (default: $DESK_AUTH, else required once it is configured)",
+    )
+    parser.add_argument(
+        "--auth-issuer",
+        default=os.environ.get("DESK_AUTH_ISSUER", ""),
+        help="WorkOS AuthKit domain, as https://<name>.authkit.app (default: $DESK_AUTH_ISSUER)",
+    )
+    parser.add_argument(
+        "--public-url",
+        default=os.environ.get("DESK_PUBLIC_URL", ""),
+        help="the Desk's own address as clients see it, without /mcp; tokens must be issued"
+        " for it (default: $DESK_PUBLIC_URL)",
+    )
+    parser.add_argument(
+        "--allowed-users",
+        type=_comma_separated,
+        default=os.environ.get("DESK_ALLOWED_USERS", ""),
+        help="comma-separated WorkOS user ids that may use the Desk (default: $DESK_ALLOWED_USERS)",
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="check the settings and stop, without serving"
+    )
     namespace = parser.parse_args(argv)
     # argparse hands back untyped attributes; copy them into a typed record.
     scenario: Path | Traversable | None = namespace.scenario
     allowed_hosts: tuple[str, ...] = namespace.allowed_hosts
+    allowed_users: tuple[str, ...] = namespace.allowed_users
+    # argparse doesn't check a default against `choices`.
+    mode: AuthMode | None = namespace.auth
+    if mode not in (None, "required", "off"):
+        parser.error("DESK_AUTH must be 'required' or 'off'")
+    host = str(namespace.host)
+    try:
+        auth = choose_auth(
+            mode,
+            issuer=str(namespace.auth_issuer).strip(),
+            public_url=str(namespace.public_url).strip(),
+            allowed_users=allowed_users,
+            listen_on=host,
+            allowed_hosts=allowed_hosts,
+        )
+    except AuthSettingsError as error:
+        parser.error(str(error))
+    if auth is not None:
+        # Clients can't reach it by any other name, so don't ask for it twice.
+        allowed_hosts = (*allowed_hosts, urlsplit(auth.public_url).netloc)
     return DeskArgs(
-        host=str(namespace.host),
+        host=host,
         port=int(namespace.port),
         scenario=scenario,
         allowed_hosts=allowed_hosts,
+        auth=auth,
+        check=bool(namespace.check),
     )
+
+
+def _describe_auth(auth: AuthSettings | None) -> str:
+    if auth is None:
+        return "auth: OFF. Anyone who can reach this Desk can use it."
+    # The number of users, not who they are.
+    return f"auth: required, from {auth.issuer}, for {len(auth.allowed_users)} allowed user(s)"
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -111,9 +178,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     except ScenarioError as error:
         sys.stderr.write(f"{error}\n")
         raise SystemExit(2) from error
+    sys.stderr.write(f"{_describe_auth(args.auth)}\n")
+    if args.check:
+        return
     # The Simulated lab is the only backend (ADR-0001). The Desk serves the
     # Scenario it was started with, and only that one.
-    app = create_app(SimulatedLab(scenario), allowed_hosts=args.allowed_hosts)
+    app = create_app(SimulatedLab(scenario), allowed_hosts=args.allowed_hosts, auth=args.auth)
     uvicorn.run(
         app,
         host=args.host,

@@ -171,8 +171,10 @@ class ClaudeConversation:
                 cache_control={"type": "ephemeral"},
                 messages=self._messages,
             )
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            # A 200 whose body is broken. The SDK lets these through as they are.
+        except (ValueError, RecursionError) as error:
+            # A 200 whose body is broken: not JSON or not UTF-8, a number too
+            # long to read, or nesting too deep. The SDK lets these through as
+            # they are.
             raise InvestigationStoppedError(_UNREADABLE) from error
         except anthropic.AuthenticationError as error:
             raise InvestigationStoppedError(
@@ -268,15 +270,16 @@ class _Response(_Read):
 def _check_it_can_be_sent_back(message: Message) -> None:
     """Refuse text or numbers that parse from JSON but can't be written to it.
 
-    Half of a surrogate pair and NaN are the two. Every block goes back to the
-    API on the next request, even those the agent doesn't read, so one of these
-    would crash that request.
+    Half of a surrogate pair, NaN and very deep nesting are the ones. Every block
+    goes back to the API on the next request, even those the agent doesn't read,
+    so one of these would crash that request. Nothing else in the message goes
+    back, so nothing else is checked.
     """
     try:
         # No warnings: pydantic would print one for each block type it doesn't know.
-        contents = message.to_dict(warnings=False)
+        contents = message.model_dump(include={"content"}, exclude_unset=True, warnings=False)
         json.dumps(contents, ensure_ascii=False, allow_nan=False).encode()
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise InvestigationStoppedError(_UNREADABLE) from error
 
 

@@ -49,9 +49,11 @@ Asking for a host, container, metric or Incident the Scenario doesn't model, or 
 
 ```bash
 docker build -t ops-desk .
-docker run --rm -p 8000:8000 ops-desk                          # the base Scenario
-docker run --rm -p 8000:8000 ops-desk --scenario failing-disk  # any packaged Scenario
+docker run --rm -p 127.0.0.1:8000:8000 -e DESK_AUTH=off ops-desk                          # the base Scenario
+docker run --rm -p 127.0.0.1:8000:8000 -e DESK_AUTH=off ops-desk --scenario failing-disk  # any packaged Scenario
 ```
+
+A container listens on every address, so the Desk in it doesn't start until it knows who may use it. `DESK_AUTH=off` lets in anyone who can reach it, which `127.0.0.1:` above limits to this machine.
 
 The container is configured with environment variables, which stand in for the flags:
 
@@ -59,10 +61,30 @@ The container is configured with environment variables, which stand in for the f
 |---|---|---|
 | `DESK_SCENARIO` | `--scenario` | a packaged Scenario name, or the path of a Scenario file |
 | `DESK_ALLOWED_HOSTS` | `--allowed-hosts` | comma-separated hostnames that clients reach the Desk by, besides `localhost` |
+| `DESK_AUTH_ISSUER` | `--auth-issuer` | the WorkOS AuthKit domain that issues access tokens, as `https://<name>.authkit.app` |
+| `DESK_PUBLIC_URL` | `--public-url` | the Desk's own address as clients see it, without `/mcp`; tokens must be issued for it |
+| `DESK_ALLOWED_USERS` | `--allowed-users` | comma-separated WorkOS user ids that may use the Desk |
+| `DESK_AUTH` | `--auth` | `off` serves without auth; `required` insists on it |
 
 A request to `/mcp` under any other hostname gets `421 Invalid Host header`. That is the MCP SDK's protection against DNS rebinding, so to reach a Desk by another name, list that name rather than looking for an off switch. An entry matches exactly: add the port if the URL has one (`rack.example:8000`), or `:*` for any port.
 
 `GET /health` answers `{"status": "ok"}` once the Desk is serving. It needs no auth and ignores the hostname.
+
+### Auth
+
+The Desk is an OAuth resource server (ADR-0005). It checks access tokens from WorkOS AuthKit, and stores no tokens or credentials. Auth is on once `DESK_AUTH_ISSUER`, `DESK_PUBLIC_URL` and `DESK_ALLOWED_USERS` are all set. With only some of them set, the Desk doesn't start.
+
+`uv run desk` listens on this machine only, so it needs no auth. If other machines could reach the Desk, because of `--host` or `--allowed-hosts`, it doesn't start without auth unless `DESK_AUTH=off`. `uv run desk --check` checks the settings and stops.
+
+| The request to `/mcp` has | Answer |
+|---|---|
+| no token, or one that is expired, forged, or for another issuer or audience | 401, with a link to `/.well-known/oauth-protected-resource/mcp`, which names the AuthKit domain |
+| a token without the `lab:read` scope, which every tool needs | 403 `insufficient_scope` |
+| a token whose user isn't in `DESK_ALLOWED_USERS` (ADR-0007) | 403, naming the user id |
+| any token, while AuthKit's signing keys can't be fetched and the last ones are over 10 minutes old | 503 |
+| a token signed with a key newer than the Desk's last fetch, for the up to 30 seconds until it may fetch again | 503 |
+
+A second scope, `investigations:write`, is reserved for storing Investigations (#11).
 
 ## Investigate an Incident
 
@@ -83,12 +105,23 @@ uv run oncall --incident INC-1
 |---|---|---|
 | `--desk` | `http://127.0.0.1:8000/mcp` | the Desk's MCP endpoint |
 | `--incident` | the Desk's only Incident | which Incident to investigate; needed when there is more than one |
+| `--new-login` | off | forget the login kept for this Desk, and log in again |
 | `--model` | `claude-sonnet-5-5` | the Claude model |
 | `--max-tool-calls` | `30` | the most tool calls the agent may make, at least 2; reading the Incident is the first |
 
 When the agent has used all its tool calls, it gets one last turn to write a Finding from what it has, and the output says so. Cost is worked out from the list prices in `src/ops_desk/oncall/prices.py`. For a model that isn't listed there, it is reported as unknown. It covers the model turns that finished, so a call that failed or was interrupted part way isn't in it.
 
 The exit code is 0 for a Finding, 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
+
+### Log in to a Desk
+
+If the Desk asks for a login, the agent opens your browser. That needs a person at a terminal, on the same machine as the browser. The login is then kept for later runs in `~/.local/state/ops-desk/` (or `$XDG_STATE_HOME/ops-desk/`), in a file only you can read. It isn't encrypted, and it doesn't run out by itself, so delete the directory to log out.
+
+To switch to another account, first log out of the old one in the browser: clear its cookies for the AuthKit domain, or AuthKit may log you straight back in. Then run the agent with `--new-login`, which forgets the login for that Desk only.
+
+Without a person there, as in CI, put an access token in `ONCALL_DESK_TOKEN`. The agent doesn't store it, and refuses to send it to any Desk but the one it was issued for. It can't renew it either, and AuthKit's access tokens last five minutes by default.
+
+If a login stops working during an Investigation, the Investigation ends without a Finding, but its record is still printed.
 
 ### Sample output
 
@@ -137,9 +170,11 @@ Wall time:     3.2 s
 
 ## Deploy to Fly.io
 
-Every merge to `main` deploys the Desk once all the CI gates pass. The `deploy` job then calls `list_hosts` on the public URL, and fails if the answer is wrong.
+Every merge to `main` deploys the Desk once all the CI gates pass. The `deploy` job then checks the Desk on its public URL: that it is healthy, that it refuses callers without a valid token, and that its metadata leads to a working AuthKit. It can't call a tool there, because only a person can log in. The `image` job does call one, with auth on, against a stand-in for AuthKit.
 
-**Not deployed yet:** the `deploy` job shows as skipped until the one-time setup below is done. After that, the MCP endpoint is `https://<app name>.fly.dev/mcp`. It has no auth until #10 lands, which is acceptable because it serves only a Simulated lab, read-only (ADR-0001, ADR-0002).
+**Not deployed yet:** the `deploy` job shows as skipped until the one-time setup below is done. After that, the MCP endpoint is `https://<app name>.fly.dev/mcp`.
+
+The job fails before it touches Fly unless it knows who may use the Desk. Do "Turn on auth" below, or choose an open Desk with `gh variable set DESK_AUTH --body off`. An open Desk serves only a Simulated lab, read-only (ADR-0001, ADR-0002).
 
 One-time setup, with [flyctl](https://fly.io/docs/flyctl/install/) installed and a Fly account with a payment method. Run it from this repo, and pick an app name, which must be unique across all of Fly:
 
@@ -153,7 +188,7 @@ fly tokens create deploy --app "$APP" --name github-actions --expiry 8760h | gh 
 gh variable set FLY_APP --body "$APP"
 ```
 
-The next merge to `main` deploys. To deploy without waiting for one, re-run the latest `main` run: `gh run rerun "$(gh run list --workflow CI --branch main --limit 1 --json databaseId --jq '.[0].databaseId')"`. To pause deploys, run `gh variable delete FLY_APP`.
+The next merge to `main` deploys. To deploy without waiting for one, run `gh workflow run CI --ref main`. It deploys the current `main` with the current settings, after the same CI gates. To pause deploys, run `gh variable delete FLY_APP`.
 
 If the deploy succeeds but the URL doesn't resolve, the app has no public IP addresses. The first deploy allocates them, but only logs a failure to do so, and later deploys don't try again. Allocate them by hand (both are free):
 
@@ -161,6 +196,50 @@ If the deploy succeeds but the URL doesn't resolve, the app has no public IP add
 fly ips allocate-v6 --app "$APP"
 fly ips allocate-v4 --shared --app "$APP"
 ```
+
+### Turn on auth
+
+One-time setup in the [WorkOS dashboard](https://dashboard.workos.com), after the Fly setup above. Do every step in the same WorkOS environment. The staging one needs no card, and WorkOS asks you to use the production one for real users. No WorkOS API key is needed.
+
+These steps follow the WorkOS docs and haven't been tried yet. Two things the docs don't confirm are marked below.
+
+1. **Authorization → Permissions**: create a permission with the slug `lab:read`.
+2. **Connect → Configuration**:
+   - Turn on Dynamic Client Registration.
+   - Add the Resource Indicator `https://<app name>.fly.dev/mcp`, exactly.
+   - Under **MCP → Default scopes**, select **Configure**, then `lab:read`, then save.
+3. Tell CI about it. The AuthKit domain looks like `<name>.authkit.app`, and should be in the dashboard's **Domains** section (not confirmed: the docs mention that section only for custom domains). Nobody is allowed in yet:
+
+   ```bash
+   gh variable set DESK_AUTH_ISSUER --body https://<name>.authkit.app
+   gh secret set DESK_ALLOWED_USERS --body nobody-yet
+   gh variable delete DESK_AUTH    # only if you had set it to off
+   gh workflow run CI --ref main
+   ```
+
+4. When that run has deployed, start the agent. Sign up in the browser it opens:
+
+   ```bash
+   export ANTHROPIC_API_KEY=...
+   uv run oncall --desk https://<app name>.fly.dev/mcp --incident INC-1
+   ```
+
+   The Desk refuses you, and the message has your user id: `user_... is not on this Desk's allowlist`. If that was the wrong account, clear the browser's cookies for the AuthKit domain and run the command again with `--new-login`.
+
+   If AuthKit rejects the redirect address instead, that is the other unconfirmed point: the agent uses `http://127.0.0.1` with a port that varies. The docs allow that address for native clients, but don't say that any port will do.
+5. In the dashboard's **Authentication** section, turn off **Sign up**. Then look in **Users** for anybody you don't know, who may have signed up while it was on, and delete them. The Desk refuses them either way. To let in someone else later, invite them from **Users → Invites**, then add their id in the same way as yours.
+6. Allow yourself in, and deploy again:
+
+   ```bash
+   gh secret set DESK_ALLOWED_USERS --body user_...    # comma-separated if there are several
+   gh workflow run CI --ref main
+   ```
+
+7. When that has deployed, run the command from step 4 again. It should end in a Finding.
+
+To shut someone out, set `DESK_ALLOWED_USERS` again without their id and run `gh workflow run CI --ref main`. They are shut out once that run has deployed, not before.
+
+### Size and cost
 
 `fly.toml` sets the machine size, the health check and the Scenario that is served. The idle cost target is under $10 a month (ADR-0005). The machine stops when nobody is calling, and Fly then bills only its disk, at $0.15 per GB a month. Left running all month, this size costs about $2. The first call after an idle spell waits for the machine to start.
 

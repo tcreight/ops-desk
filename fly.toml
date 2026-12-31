@@ -3,7 +3,8 @@
 #
 # There is no `app` here: names are unique across all of Fly, so the name lives
 # in the FLY_APP repository variable. CI passes it with --app and derives the
-# Desk's public hostname (DESK_ALLOWED_HOSTS) from it.
+# Desk's public URL from it. CI also passes the auth settings. Without them the
+# Desk refuses to start, so a deploy by hand can't open it by accident.
 
 primary_region = "iad"
 

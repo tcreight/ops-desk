@@ -32,6 +32,7 @@ STARTUP_TIMEOUT_SECONDS = 20
 def desk_process(*python_args: str, **env: str) -> Generator[tuple[str, subprocess.Popen[bytes]]]:
     """Run `desk` on 0.0.0.0 with `env` set; yield its base URL and process.
 
+    Auth is off, on purpose; tests/test_desk_auth.py covers a Desk with auth on.
     `python_args` replace `-m ops_desk.desk`, to start it another way.
     """
     entry = python_args or ("-m", "ops_desk.desk")
@@ -40,7 +41,7 @@ def desk_process(*python_args: str, **env: str) -> Generator[tuple[str, subproce
         port = sock.getsockname()[1]
     process = subprocess.Popen(
         [sys.executable, *entry, "--host", "0.0.0.0", "--port", str(port)],
-        env={**os.environ, **env},
+        env={**os.environ, "DESK_AUTH": "off", **env},
     )
     url = f"http://127.0.0.1:{port}"
     try:
