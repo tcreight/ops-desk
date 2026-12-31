@@ -16,8 +16,11 @@ import httpx2
 from mcp.client.oauth import OAuthError
 from pydantic_core import to_json
 
+from ops_desk.logs import get_logger
 from ops_desk.oncall.desk_login import NEW_LOGIN_FLAG, TOKEN_VARIABLE, DeskLogin
 from ops_desk.oncall.records import Investigation
+
+_log = get_logger(__name__)
 
 REPORT_VERSION = 1
 
@@ -34,8 +37,10 @@ class ReportOutcome:
     """What became of the report. `message` is for whoever ran the agent."""
 
     message: str
-    # The Desk should have stored it and didn't. A Desk with no storage is fine.
+    # The Desk should have stored it and didn't.
     failed: bool
+    # The Desk stores nothing, which is fine and no news to anyone.
+    no_storage: bool = False
 
 
 def report_url(desk_url: str) -> httpx2.URL:
@@ -50,6 +55,14 @@ def report_body(investigation: Investigation, report_id: UUID) -> bytes:
 
 def report_to_desk(investigation: Investigation, desk_url: str, login: DeskLogin) -> ReportOutcome:
     """Send it, and say how that went. Never raises: the Finding is already out."""
+    outcome = _try_to_report(investigation, desk_url, login)
+    result = "no_storage" if outcome.no_storage else "failed" if outcome.failed else "stored"
+    # At info even if it failed: the command tells the person that in plain text.
+    _log.info("investigation reported", outcome=result)
+    return outcome
+
+
+def _try_to_report(investigation: Investigation, desk_url: str, login: DeskLogin) -> ReportOutcome:
     try:
         return asyncio.run(_report(investigation, desk_url, login))
     except KeyboardInterrupt:
@@ -94,11 +107,13 @@ def _outcome(response: httpx2.Response) -> ReportOutcome:
         case 200 | 201:
             return ReportOutcome(f"stored on the Desk as Investigation {said}", failed=False)
         case 501:
-            return ReportOutcome(f"not stored. {said}", failed=False)
+            return ReportOutcome(f"not stored. {said}", failed=False, no_storage=True)
         case 404 | 405:
             # Some other MCP server, or a Desk from before it stored anything.
             return ReportOutcome(
-                "not stored. This Desk doesn't store Investigations.", failed=False
+                "not stored. This Desk doesn't store Investigations.",
+                failed=False,
+                no_storage=True,
             )
         case status:
             return _not_stored(f"the Desk answered {status}: {said}")

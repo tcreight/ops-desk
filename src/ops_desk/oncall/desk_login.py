@@ -9,6 +9,7 @@ and only over HTTPS or to this machine.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
@@ -191,11 +192,16 @@ def _prepared_directory(environment: Mapping[str, str]) -> Path | None:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # It and the files may have been there already, with other permissions.
         directory.chmod(0o700)
-        for file in directory.iterdir():
-            if file.is_file() and not file.is_symlink():
-                file.chmod(0o600)
+        files = list(directory.iterdir())
     except OSError:
         return None
+    for file in files:
+        # One file that can't be changed, or that SQLite has just deleted, is no
+        # reason to lose the login: the directory already keeps everyone else out.
+        with contextlib.suppress(OSError):
+            # `chmod` follows a link, and what it points to isn't ours.
+            if file.is_file() and not file.is_symlink():
+                file.chmod(0o600)
     return directory
 
 

@@ -50,6 +50,8 @@ def build_mcp_server(
         instructions="Read-only tools for investigating Incidents in a Lab.",
         auth=_sdk_auth_settings(auth, resource, stores_investigations) if auth else None,
         token_verifier=verifier,
+        # Leaves logging alone, instead of adding a plain-text handler.
+        log_level=None,
     )
 
     @server.tool(annotations=READ_ONLY)

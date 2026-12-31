@@ -7,7 +7,6 @@ is genuine, meant for this Desk, and held by somebody on the allowlist.
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, cast
@@ -21,8 +20,10 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ops_desk.desk.auth import AuthSettings
+from ops_desk.desk.request_log import note_refusal
+from ops_desk.logs import get_logger
 
-logger = logging.getLogger(__name__)
+_log = get_logger(__name__)
 
 # The one algorithm AuthKit signs with. The token's own header never gets to
 # choose, which rules out `none` and an HMAC keyed with the public key.
@@ -114,7 +115,7 @@ class SigningKeys:
                     response.raise_for_status()
             keys = _usable_keys(response.json())
         except (httpx2.HTTPError, TimeoutError, ValueError, RecursionError) as error:
-            logger.warning("Can't fetch the signing keys: %s", type(error).__name__)
+            _log.warning("signing keys not fetched", error_type=type(error).__name__)
             return
         self._keys = keys
         self._fetched_at = started_at
@@ -140,7 +141,7 @@ def _usable_keys(document: Any) -> dict[str, jwt.PyJWK]:
             try:
                 keys[key_id] = jwt.PyJWK(fields, algorithm=ALGORITHM)
             except jwt.PyJWTError:
-                logger.warning("Ignoring a signing key that can't be read")
+                _log.warning("unreadable signing key ignored")
     if not keys:
         raise ValueError("no usable signing keys")
     return keys
@@ -163,8 +164,8 @@ class AuthKitTokenVerifier:
             claims = await self._claims(token)
         # ValueError and RecursionError: JSON made to break the parser.
         except (jwt.PyJWTError, ValueError, RecursionError) as error:
-            # The name only. The message can quote the token's claims.
-            logger.warning("Refused a token: %s", type(error).__name__)
+            # Logs the error's name only. Its message can quote the token's claims.
+            note_refusal("invalid token", error)
             return None
         user = str(claims["sub"])
         if user not in self._settings.allowed_users:
@@ -226,6 +227,9 @@ class AnswerRefusals:
         try:
             await self._app(scope, receive, send)
         except RefusedError as refused:
+            note_refusal(
+                "user not allowed" if refused.status == 403 else "signing keys not available"
+            )
             # Raised while reading the headers, so nothing has been sent yet. An
             # MCP client shows a JSON-RPC error to its user, whatever the HTTP
             # status, but hides any other body. The message was never read, so

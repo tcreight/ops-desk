@@ -68,6 +68,7 @@ The container is configured with environment variables, which stand in for the f
 | `DESK_ALLOWED_USERS` | `--allowed-users` | comma-separated WorkOS user ids that may use the Desk |
 | `DESK_AUTH` | `--auth` | `off` serves without auth; `required` insists on it |
 | `DESK_DATABASE_URL` | none, because it holds a password | the Postgres to store Investigations in |
+| `DESK_LOG_LEVEL` | `--log-level` | `debug`, `info` (the default), `warning` or `error`; see [Logs](#logs) |
 
 A request to `/mcp` under any other hostname gets `421 Invalid Host header`. That is the MCP SDK's protection against DNS rebinding, so to reach a Desk by another name, list that name rather than looking for an off switch. An entry matches exactly: add the port if the URL has one (`rack.example:8000`), or `:*` for any port.
 
@@ -77,7 +78,7 @@ A request to `/mcp` under any other hostname gets `421 Invalid Host header`. Tha
 
 The Desk is an OAuth resource server (ADR-0005). It checks access tokens from WorkOS AuthKit, and stores no tokens or credentials. Auth is on once `DESK_AUTH_ISSUER`, `DESK_PUBLIC_URL` and `DESK_ALLOWED_USERS` are all set. With only some of them set, the Desk doesn't start.
 
-`uv run desk` listens on this machine only, so it needs no auth. If other machines could reach the Desk, because of `--host` or `--allowed-hosts`, it doesn't start without auth unless `DESK_AUTH=off`. `uv run desk --check` checks the settings and stops.
+`uv run desk` listens on this machine only, so it needs no auth. If other machines could reach the Desk, because of `--host` or `--allowed-hosts`, it doesn't start without auth unless `DESK_AUTH=off`. `uv run desk --check` checks the settings, says in plain text what auth would be, and stops.
 
 | The request to `/mcp` has | Answer |
 |---|---|
@@ -126,6 +127,7 @@ uv run oncall --incident INC-1
 | `--incident` | the Desk's only Incident | which Incident to investigate; needed when there is more than one |
 | `--new-login` | off | forget the login kept for this Desk, and log in again |
 | `--model` | `claude-sonnet-5-5` | the Claude model |
+| `--log-level` | `$ONCALL_LOG_LEVEL`, else `warning` | which [log lines](#logs) to write to stderr |
 | `--max-tool-calls` | `30` | the most tool calls the agent may make, at least 2; reading the Incident is the first |
 
 When the agent has used all its tool calls, it gets one last turn to write a Finding from what it has, and the output says so. Cost is worked out from the list prices in `src/ops_desk/oncall/prices.py`. For a model that isn't listed there, it is reported as unknown. It covers the model turns that finished, so a call that failed or was interrupted part way isn't in it.
@@ -142,7 +144,7 @@ To switch to another account, first log out of the old one in the browser: clear
 
 Without a person there, as in CI, put an access token in `ONCALL_DESK_TOKEN`. The agent doesn't store it, and refuses to send it to any Desk but the one it was issued for. It can't renew it either, and AuthKit's access tokens last five minutes by default.
 
-If a login stops working during an Investigation, the Investigation ends without a Finding, but its record is still printed.
+If a login stops working during an Investigation, or the Desk starts to refuse requests, the Investigation ends without a Finding, but its record is still printed.
 
 ### Sample output
 
@@ -188,6 +190,22 @@ Output tokens: 1,170
 Cost:          $0.0428
 Wall time:     3.2 s
 ```
+
+## Logs
+
+Both commands write their logs to stderr, one JSON object per line:
+
+```json
+{"time": "2026-12-31T06:44:15.276+00:00", "level": "info", "process": "desk", "scenario": "failing-disk", "logger": "ops_desk.desk.tool_log", "event": "tool call", "tool": "get_host", "outcome": "caller_error", "seconds": 0.0007, "error_type": "NotModeledError"}
+```
+
+- **The Desk** logs each request and each tool call. A tool call's `outcome` is `ok`, `caller_error` (the caller asked for something that isn't there), `crash` or `cancelled`. A refused request (401, 403, 421 or 503) has a `reason`, such as `storage not available`. Health checks that pass aren't logged. Every line names the Scenario, so don't show the Desk's logs to whoever is being tested on it.
+- **The On-call agent** prints the Finding to stdout, and nothing else ever goes there. It logs only warnings by default. To see each tool call, run `uv run oncall --log-level info 2>oncall.jsonl`. Its outcomes are `ok`, `tool_error`, `stopped` (the Desk went away or refused) and `interrupted`. When the agent can't start, it says so on stderr in plain text. So do the browser login and the line that says whether the Desk stored the Investigation. If the Desk has no storage there is no such line, only `no_storage` in the log.
+- **`trace_id`** is on a line once something sets it. Nothing does yet (#13).
+
+No log line holds a token, an API key, the database's connection string, a reported Investigation, a tool's arguments or its result. Lines are built only from parts that can't hold one (`src/ops_desk/logs.py`): our own lines have a fixed list of fields, library lines have the library's fixed text without the values, and exceptions have their type and place without their text. So a `%s` in an `event` is what it should look like, and `where` says which line of code to read. At `debug`, the libraries' routine lines show too, but never their debug lines, whatever `ANTHROPIC_LOG` says.
+
+To log a new field, add its name to `FIELDS` in that file. For an exception's text while developing, use a debugger or a test.
 
 ## Deploy to Fly.io
 
@@ -258,7 +276,7 @@ These steps follow the WorkOS docs and haven't been tried yet. Two things the do
 
 7. When that has deployed, run the command from step 4 again. It should end in a Finding.
 
-To shut someone out, set `DESK_ALLOWED_USERS` again without their id and run `gh workflow run CI --ref main`. They are shut out once that run has deployed, not before.
+To shut someone out, set `DESK_ALLOWED_USERS` again without their id and run `gh workflow run CI --ref main`. If they were the only user, set it to `nobody-yet`: with an empty list the deploy fails, and the Desk already running still lets them in. They are shut out once that run has deployed, not before.
 
 ### Turn on storage
 

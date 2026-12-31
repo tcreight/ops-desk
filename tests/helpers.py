@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from mcp.types import CallToolResult, TextContent
 
@@ -59,3 +61,17 @@ def error_text(result: CallToolResult) -> str:
     (block,) = result.content
     assert isinstance(block, TextContent)
     return block.text
+
+
+def log_lines(output: str) -> list[dict[str, Any]]:
+    """Every line of `output`, each of which must be one JSON object."""
+    lines = [json.loads(line) for line in output.splitlines()]
+    assert all(isinstance(line, dict) for line in lines)
+    return lines
+
+
+def leaked_parts(output: str, secret: str, size: int = 12) -> list[str]:
+    """Every run of `size` characters of `secret` that shows up in `output`."""
+    assert len(secret) >= size
+    parts = (secret[start : start + size] for start in range(len(secret) - size + 1))
+    return [part for part in parts if part in output]

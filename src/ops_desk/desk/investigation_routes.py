@@ -7,7 +7,6 @@ Plain HTTP and not an MCP tool, so that every Desk tool stays read-only
 from __future__ import annotations
 
 import hashlib
-import logging
 
 import anyio
 import psycopg
@@ -38,10 +37,12 @@ from ops_desk.desk.investigation_report import (
     has_too_many_values,
 )
 from ops_desk.desk.investigation_store import InvestigationStore, ReportConflictError
+from ops_desk.desk.request_log import note_refusal
 from ops_desk.lab.backend import LabBackend
 from ops_desk.lab.errors import NotModeledError
+from ops_desk.logs import get_logger
 
-logger = logging.getLogger(__name__)
+_log = get_logger(__name__)
 
 INVESTIGATIONS_PATH = "/investigations"
 
@@ -151,11 +152,12 @@ class _StoreReports:
             return _refusal(409, "A different report with this report_id is already stored.")
         except psycopg.DataError as error:
             # Passed every check here, and Postgres still can't hold it.
-            logger.warning("Can't store a report: %s", describe(error))
+            _log.warning("report not storable", reason=describe(error))
             return _refusal(422, "The report has a value that can't be stored.")
         except (psycopg.Error, TimeoutError) as error:
             reason = describe(error) if isinstance(error, psycopg.Error) else "timed out"
-            logger.error("Can't reach the storage: %s", reason)
+            _log.error("storage not available", reason=reason)
+            note_refusal("storage not available", error)
             return _refusal(503, "The Desk can't reach its storage at the moment. Try again.")
         # The id and nothing else. The agent mustn't learn the Scenario.
         return JSONResponse({"id": str(stored.id)}, status_code=201 if stored.is_new else 200)

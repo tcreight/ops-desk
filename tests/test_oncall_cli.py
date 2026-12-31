@@ -35,12 +35,6 @@ from tests.test_oncall_claude import FAKE_KEY, TOOL_USE, Api, client_answering, 
 
 pytestmark = pytest.mark.anyio
 
-# After every run on a local Desk. A note, not an error.
-NOT_STORED = (
-    "\noncall: not stored. This Desk doesn't store Investigations, because it runs without auth"
-    " and so can't tell who reported one.\n"
-)
-
 TWO_INCIDENTS = """\
 name: two-incidents
 seed: 1
@@ -249,7 +243,7 @@ async def test_ctrl_c_while_printing_still_prints_the_whole_record_once(
     printed_in_full = output.getvalue().count("# Time to diagnose")
     # A second Ctrl-C means it: stop, but still without a traceback.
     assert printed_in_full == (1 if interrupts == 1 else 0)
-    assert capsys.readouterr().err == (NOT_STORED if interrupts == 1 else "oncall: interrupted\n")
+    assert capsys.readouterr().err == ("" if interrupts == 1 else "oncall: interrupted\n")
 
 
 @pytest.mark.parametrize("interrupts", [1, 2])
@@ -274,7 +268,7 @@ def test_ctrl_c_while_connections_close_still_prints_the_finding(
     captured = capsys.readouterr()
     assert "The disk sda in pve-3 is failing." in captured.out
     assert captured.out.count("# Time to diagnose") == 1
-    assert captured.err == NOT_STORED
+    assert captured.err == ""
 
 
 async def test_an_error_while_connections_close_still_prints_the_finding(
@@ -313,7 +307,7 @@ async def test_a_reader_that_stops_early_is_not_an_error(desk_url: str) -> None:
     process.stdout.close()
     process.stdout = None
     _, error = await anyio.to_thread.run_sync(functools.partial(process.communicate, b"", 60))
-    assert error.decode() == NOT_STORED
+    assert error == b""
     assert process.returncode == 0
 
 

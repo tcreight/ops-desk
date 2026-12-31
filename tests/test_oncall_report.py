@@ -27,7 +27,7 @@ from ops_desk.oncall.desk_report import ReportOutcome, report_to_desk, report_ur
 from ops_desk.oncall.errors import InvestigationStoppedError
 from ops_desk.oncall.records import Incident, Investigation, TimeToDiagnose, TokenUsage
 from tests.fake_issuer import FakeIssuer
-from tests.helpers import running_desk, running_desk_with_auth
+from tests.helpers import log_lines, running_desk, running_desk_with_auth
 from tests.scripted_model import SAMPLE_SCRIPT, ScriptedModel
 from tests.serving import free_port, serving
 from tests.test_oncall_claude import FAKE_KEY
@@ -164,13 +164,21 @@ async def test_a_desk_without_storage_is_not_an_error(
     use_script(monkeypatch, ScriptedModel(SAMPLE_SCRIPT))
     if auth:
         async with running_desk_with_auth(failing_disk()) as (url, _):
-            assert await oncall("--desk", url) == 0
+            assert await oncall("--desk", url, "--log-level", "info") == 0
     else:
         async with running_desk(failing_disk()) as url:
-            assert await oncall("--desk", url) == 0
+            assert await oncall("--desk", url, "--log-level", "info") == 0
     error = capsys.readouterr().err
-    assert "oncall: not stored. This Desk doesn't store Investigations" in error
-    assert "NOT STORED" not in error
+    # Not in plain text: it is the usual case on a local Desk.
+    assert "oncall:" not in error
+    # The login does write a line of its own.
+    lines = log_lines("\n".join(line for line in error.splitlines() if line.startswith("{")))
+    assert [line["outcome"] for line in lines if line["event"] == "investigation reported"] == [
+        "no_storage"
+    ]
+    # Nor is it an error in the Desk's own log.
+    (refused,) = (line for line in lines if line.get("path") == "/investigations")
+    assert (refused["status"], refused["level"]) == (501, "info")
 
 
 async def test_a_database_that_is_down_keeps_the_finding_and_exits_3(
@@ -258,7 +266,9 @@ async def test_a_refusal_is_tried_again_only_if_that_can_help(status: int, attem
 @pytest.mark.parametrize("status", [404, 405])
 async def test_a_desk_from_before_there_was_storage_is_not_an_error(status: int) -> None:
     async with Answers(status).serve() as url:
-        assert not (await report(url)).failed
+        outcome = await report(url)
+    assert outcome.no_storage
+    assert not outcome.failed
 
 
 async def test_a_redirect_is_not_followed() -> None:

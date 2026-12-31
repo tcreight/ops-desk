@@ -8,6 +8,7 @@ the contract together: the agent and the Desk can't import each other's model
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from decimal import Decimal
@@ -22,6 +23,7 @@ from mcp import Client
 from mcp.client.oauth import BearerAuth
 from psycopg.rows import dict_row
 
+from ops_desk import logs
 from ops_desk.desk import investigation_routes
 from ops_desk.desk.auth import INVESTIGATIONS_WRITE, LAB_READ
 from ops_desk.desk.database import Database
@@ -47,7 +49,7 @@ from ops_desk.oncall.records import (
     ToolCall,
 )
 from tests.fake_issuer import FakeIssuer
-from tests.helpers import running_desk, running_desk_with_auth
+from tests.helpers import log_lines, running_desk, running_desk_with_auth
 from tests.scripted_model import SAMPLE_SCRIPT, ScriptedModel, asks, concludes
 from tests.test_desk_auth import BAD_TOKENS, CALLS
 
@@ -638,8 +640,11 @@ async def test_a_refusal_reaches_a_client_that_is_still_sending(
 
 
 async def test_a_database_that_is_down_is_a_503_that_gives_nothing_away(
-    caplog: pytest.LogCaptureFixture, capfd: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
+    logs.configure("desk", logging.DEBUG, scenario=SCENARIO)
+    # The safety net would hide a leak in what is meant to be the guarantee.
+    monkeypatch.setattr(logs, "_mask", str)
     broken = Database("postgresql://owner:hidden-word@127.0.0.1:1/desk")
     store = InvestigationStore(broken, SCENARIO)
     async with running_desk_with_auth(failing_disk(), store=store) as (url, issuer):
@@ -651,10 +656,35 @@ async def test_a_database_that_is_down_is_a_503_that_gives_nothing_away(
         async with Client(url, auth=BearerAuth(issuer.token())) as client:
             assert (await client.call_tool("list_hosts", {})).is_error is False
     captured = capfd.readouterr()
-    shown = f"{response.text} {caplog.text} {captured.out} {captured.err} {store!r}"
-    assert "OperationalError" in caplog.text
-    assert "hidden-word" not in shown
-    assert "owner" not in shown
+    lines = log_lines(captured.err)
+    (why,) = (line for line in lines if line["event"] == "storage not available")
+    assert why["reason"].startswith("OperationalError")
+    (request,) = (line for line in lines if line.get("path") == "/investigations")
+    assert (request["status"], request["reason"]) == (503, "storage not available")
+    shown = f"{response.text} {captured.out} {captured.err} {store!r}"
+    for secret in ("hidden-word", "owner", *issuer.secrets):
+        assert secret not in shown
+
+
+async def test_the_log_never_has_the_report_or_the_token(
+    monkeypatch: pytest.MonkeyPatch, database: Database, capfd: pytest.CaptureFixture[str]
+) -> None:
+    logs.configure("desk", logging.DEBUG, scenario=SCENARIO)
+    monkeypatch.setattr(logs, "_mask", str)
+    store = InvestigationStore(database, SCENARIO)
+    marker = "marker-from-the-report"
+    async with running_desk_with_auth(failing_disk(), store=store) as (url, issuer):
+        token = issuer.token(scope=BOTH)
+        stored = await post(url, a_report() | {"model": marker}, token)
+        invalid = await post(url, a_report() | {marker: marker, "model": [marker]}, token)
+        no_scope = await post(url, a_report() | {"model": marker}, issuer.token())
+    assert [stored.status_code, invalid.status_code, no_scope.status_code] == [201, 422, 403]
+    error = capfd.readouterr().err
+    requests = [line for line in log_lines(error) if line.get("path") == "/investigations"]
+    assert [line["status"] for line in requests] == [201, 422, 403]
+    assert requests[-1]["reason"] == "insufficient scope"
+    for secret in (marker, *issuer.secrets):
+        assert secret not in error
 
 
 async def test_a_database_without_the_schema_is_a_503(empty_database: Database) -> None:

@@ -92,6 +92,18 @@ def test_oncall_may_not_import_dynamically(source: str) -> None:
     assert "TID251" in result.stdout
 
 
+def test_no_part_of_the_desk_or_lab_comes_in_through_a_shared_module() -> None:
+    # Ruff sees only direct imports, and `ops_desk.logs` is shared.
+    source = (
+        "import sys, ops_desk.oncall.cli\n"
+        "print(*(m for m in sys.modules if m.startswith(('ops_desk.desk', 'ops_desk.lab'))))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", source], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == ""
+
+
 def test_oncall_may_import_its_own_package() -> None:
     result = ruff_check("from ops_desk.oncall import thing\n", ONCALL_PROBE)
     assert result.returncode == 0, result.stdout + result.stderr

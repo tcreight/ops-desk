@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -137,6 +138,19 @@ def test_the_desk_serves_the_scenario_it_was_started_with(
     main(["--scenario", str(chosen)])
     (lab,) = served
     assert lab.scenario.name == "chosen"
+
+
+def test_the_log_level_can_be_chosen(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert parse_args([]).log_level == logging.INFO
+    monkeypatch.setenv("DESK_LOG_LEVEL", "error")
+    assert parse_args([]).log_level == logging.ERROR
+    assert parse_args(["--log-level", "debug"]).log_level == logging.DEBUG
+    monkeypatch.setenv("DESK_LOG_LEVEL", "loud")
+    with pytest.raises(SystemExit):
+        parse_args([])
+    assert "must be one of: debug, info, warning, error" in capsys.readouterr().err
 
 
 # --- Auth: on, off on purpose, or not started ------------------------------------------

@@ -1,5 +1,5 @@
-# CI gates for every PR into main, and the deploy that follows each merge
-# (AGENTS.md, Workflow).
+# CI gates for every PR into main, and the deploy that follows each merge, or a
+# run started by hand on main (AGENTS.md, Workflow).
 #
 # The job ids `checks` and `gitleaks` are load-bearing: branch protection on
 # main lists them as required status checks. Renaming a job leaves the old name

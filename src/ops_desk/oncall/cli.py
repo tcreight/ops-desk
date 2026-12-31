@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from ops_desk import logs
 from ops_desk.oncall.claude import ClaudeModel, api_key_from
 from ops_desk.oncall.config import (
     DEFAULT_DESK_URL,
@@ -42,6 +44,8 @@ class OncallArgs:
     config: AgentConfig
     # Forget the login kept for this Desk and ask for another.
     new_login: bool = False
+    # Quiet by default: what a person wants is the Finding.
+    log_level: int = logging.WARNING
 
 
 def _tool_call_limit(text: str) -> int:
@@ -80,6 +84,7 @@ def parse_args(argv: Sequence[str] | None = None) -> OncallArgs:
         action="store_true",
         help="forget the login kept for this Desk and log in again, such as with another account",
     )
+    logs.add_level_option(parser, "ONCALL_LOG_LEVEL", default="warning")
     namespace = parser.parse_args(argv)
     # argparse hands back untyped attributes; copy them into a typed record.
     incident_id: str | None = namespace.incident
@@ -90,6 +95,7 @@ def parse_args(argv: Sequence[str] | None = None) -> OncallArgs:
             model=str(namespace.model), max_tool_calls=int(namespace.max_tool_calls)
         ),
         new_login=bool(namespace.new_login),
+        log_level=int(namespace.log_level),
     )
 
 
@@ -155,6 +161,8 @@ def _print(investigation: Investigation) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    # To stderr. Stdout has the Finding and Time to diagnose, and nothing else.
+    logs.configure("oncall", args.log_level)
     try:
         api_key = api_key_from(os.environ)
         login = _log_in(args)
@@ -170,7 +178,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         sys.stderr.write("oncall: interrupted\n")
         raise SystemExit(EXIT_INTERRUPTED) from error
     outcome = report_to_desk(investigation, args.desk_url, login)
-    sys.stderr.write(f"\noncall: {outcome.message}\n")
+    if not outcome.no_storage:
+        sys.stderr.write(f"\noncall: {outcome.message}\n")
     if investigation.finding is None:
         raise SystemExit(EXIT_NO_FINDING)
     if outcome.failed:
