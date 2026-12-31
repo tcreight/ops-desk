@@ -9,10 +9,14 @@ license-files = ["LICENSE"]
 authors = [{ name = "Tyler Creighton" }]
 dependencies = [
     "anthropic>=2.25,<3",
+    # Root certificates for the Postgres connection: libpq reads them from a file.
+    "certifi>=2026.1",
     "fastapi>=0.168",
     # Already there through mcp, which uses both for the same jobs.
     "httpx2>=2.18",
     "mcp>=2.4,<3",
+    # `binary` brings its own libpq, which the slim image doesn't have.
+    "psycopg[binary]>=3.3.11,<4",
     "pydantic>=2.14.4",
     "pyjwt[crypto]>=2.15",
     "pyyaml>=6.0.5",
@@ -30,6 +34,9 @@ oncall = "ops_desk.oncall.cli:main"
 [dependency-groups]
 # `uv sync` installs this group by default, so a fresh clone gets every gate.
 dev = [
+    # A whole Postgres in a wheel, for database tests on a machine without one.
+    # Never in the image: the `image` job checks.
+    "pixeltable-pgserver>=0.7.2,<0.8",
     "pre-commit>=4.0",
     "pyright>=1.1.400",
     "pytest>=8.3",

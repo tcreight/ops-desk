@@ -8,7 +8,8 @@ from contextlib import asynccontextmanager
 from mcp.types import CallToolResult, TextContent
 
 from ops_desk.desk.app import create_app
-from ops_desk.desk.auth import AuthSettings
+from ops_desk.desk.auth import INVESTIGATIONS_WRITE, LAB_READ, AuthSettings
+from ops_desk.desk.investigation_store import InvestigationStore
 from ops_desk.lab.scenario import SCENARIOS
 from ops_desk.lab.simulated import SimulatedLab
 from tests.fake_issuer import FakeIssuer, running_issuer
@@ -22,16 +23,18 @@ SCENARIO_FILES = sorted(
 
 
 @asynccontextmanager
-async def running_desk(lab: SimulatedLab) -> AsyncGenerator[str]:
+async def running_desk(
+    lab: SimulatedLab, *, store: InvestigationStore | None = None
+) -> AsyncGenerator[str]:
     """Run the Desk over `lab` on a free local port and yield its MCP endpoint."""
     port = free_port()
-    async with serving(create_app(lab), port):
+    async with serving(create_app(lab, store=store), port):
         yield f"http://127.0.0.1:{port}/mcp"
 
 
 @asynccontextmanager
 async def running_desk_with_auth(
-    lab: SimulatedLab, *allowed_users: str
+    lab: SimulatedLab, *allowed_users: str, store: InvestigationStore | None = None
 ) -> AsyncGenerator[tuple[str, FakeIssuer]]:
     """The same with auth on. Yields the endpoint and the issuer it trusts."""
     port = free_port()
@@ -42,7 +45,10 @@ async def running_desk_with_auth(
             public_url=public_url,
             allowed_users=frozenset(allowed_users or ["user_allowed"]),
         )
-        async with serving(create_app(lab, auth=auth), port):
+        if store is not None:
+            # What the README has the maintainer do in AuthKit.
+            issuer.default_scopes = [LAB_READ, INVESTIGATIONS_WRITE]
+        async with serving(create_app(lab, auth=auth, store=store), port):
             yield issuer.resource, issuer
 
 

@@ -13,6 +13,13 @@ primary_region = "iad"
 kill_signal = "SIGTERM"
 kill_timeout = 10
 
+# Before each deploy, in a temporary machine with the new image and the app's
+# secrets. Fly keeps the image's entrypoint, so this is a flag for `desk`. If it
+# fails, the deploy stops and the old version stays. Without a database it does
+# nothing.
+[deploy]
+  release_command = "--migrate"
+
 [env]
   # Any packaged Scenario name. This one has an Incident to investigate.
   DESK_SCENARIO = "failing-disk"

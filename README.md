@@ -15,6 +15,8 @@ uv run pyright               # strict type check
 uv run pytest
 ```
 
+The database tests start their own Postgres, from a wheel that `uv sync` installs, on a socket in a temporary directory. They need no root and no Docker. To use another server, set `OPS_DESK_TEST_POSTGRES`. The tests refuse one that isn't on this machine or whose database isn't named `ops_desk_throwaway`. In CI a missing database fails the tests instead of skipping them.
+
 CI (`.github/workflows/ci.yml`) runs the same gates, plus gitleaks over the full history and a build and test of the Docker image, on every PR into `main`.
 
 The public-denylist hook reads one regex per line from `~/.config/ops-desk/public-denylist`, which lives outside the repo on purpose. Without that file the hook says it skipped and passes.
@@ -65,6 +67,7 @@ The container is configured with environment variables, which stand in for the f
 | `DESK_PUBLIC_URL` | `--public-url` | the Desk's own address as clients see it, without `/mcp`; tokens must be issued for it |
 | `DESK_ALLOWED_USERS` | `--allowed-users` | comma-separated WorkOS user ids that may use the Desk |
 | `DESK_AUTH` | `--auth` | `off` serves without auth; `required` insists on it |
+| `DESK_DATABASE_URL` | none, because it holds a password | the Postgres to store Investigations in |
 
 A request to `/mcp` under any other hostname gets `421 Invalid Host header`. That is the MCP SDK's protection against DNS rebinding, so to reach a Desk by another name, list that name rather than looking for an off switch. An entry matches exactly: add the port if the URL has one (`rack.example:8000`), or `:*` for any port.
 
@@ -84,7 +87,23 @@ The Desk is an OAuth resource server (ADR-0005). It checks access tokens from Wo
 | any token, while AuthKit's signing keys can't be fetched and the last ones are over 10 minutes old | 503 |
 | a token signed with a key newer than the Desk's last fetch, for the up to 30 seconds until it may fetch again | 503 |
 
-A second scope, `investigations:write`, is reserved for storing Investigations (#11).
+### Store Investigations
+
+With auth on and `DESK_DATABASE_URL` set, the Desk stores what the On-call agent reports to `POST /investigations` (ADR-0008). That is an HTTP endpoint, not an MCP tool: every tool stays read-only. Without a database, the tools work the same and nothing is stored.
+
+| The request to `/investigations` has | Answer |
+|---|---|
+| no valid token, or a user who isn't allowed | 401, 403 or 503, as for `/mcp` |
+| a token without the `investigations:write` scope | 403 `insufficient_scope` |
+| a good report | 201 with its id, or 200 if the same report was stored before |
+| a report that is malformed, or larger than 4 MB | 422 or 413 |
+| an Incident the Desk doesn't have, or a used report id with different content | 409 |
+| a good report, but the database can't be reached | 503 |
+| anything, on a Desk without auth or without a database | 501, once the token checks have passed |
+
+`uv run desk --migrate` creates or updates the tables, and is safe to run again. The migrations are the SQL files in `src/ops_desk/desk/migrations/`. Never edit one that has been applied: add the next number. The old version keeps serving while a migration runs, so it must still work afterwards.
+
+Any server that isn't on this machine must present a valid certificate for its hostname, whatever `sslmode` the connection string asks for.
 
 ## Investigate an Incident
 
@@ -111,7 +130,9 @@ uv run oncall --incident INC-1
 
 When the agent has used all its tool calls, it gets one last turn to write a Finding from what it has, and the output says so. Cost is worked out from the list prices in `src/ops_desk/oncall/prices.py`. For a model that isn't listed there, it is reported as unknown. It covers the model turns that finished, so a call that failed or was interrupted part way isn't in it.
 
-The exit code is 0 for a Finding, 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
+The agent then reports the Investigation to the Desk, with or without a Finding, and says on stderr whether it was stored. A Desk without storage, such as a plain `uv run desk`, is not an error.
+
+The exit code is 0 for a Finding, 3 for a Finding that the Desk should have stored but didn't (the Finding is still printed, and the output says why), 1 when the Investigation ended without one (the output says why, and what it cost), and 2 when it never started, for example because the Desk can't be reached. Ctrl-C ends the Investigation without a Finding and still prints what was done; before the Incident has been read, there is nothing to print and the exit code is 130.
 
 ### Log in to a Desk
 
@@ -239,9 +260,44 @@ These steps follow the WorkOS docs and haven't been tried yet. Two things the do
 
 To shut someone out, set `DESK_ALLOWED_USERS` again without their id and run `gh workflow run CI --ref main`. They are shut out once that run has deployed, not before.
 
+### Turn on storage
+
+One-time setup, after "Turn on auth" above. Do the steps in this order: once the Desk has a database, its clients ask for the new scope, and AuthKit fails their logins if step 1 isn't done.
+
+These steps follow the WorkOS and Neon docs and haven't been tried yet.
+
+1. In the WorkOS dashboard, in the same environment as before:
+   - **Authorization → Permissions**: create a permission with the slug `investigations:write`.
+   - **Connect → Configuration → MCP → Default scopes**: select **Configure**, add `investigations:write`, keep `lab:read`, and save.
+2. In the [Neon console](https://console.neon.tech), create a project on the Free plan: Postgres 18, region **AWS US East (N. Virginia)**, which is nearest to the Desk's Fly region.
+3. Select **Connect** and turn **Connection pooling** off. Copy the connection string.
+4. Give it to CI, which passes it to Fly as a secret. The command asks for the value, so it doesn't end up in your shell history:
+
+   ```bash
+   gh secret set DESK_DATABASE_URL
+   gh workflow run CI --ref main
+   ```
+
+   The deploy creates the tables before the new version starts. If it can't, it stops and the old version keeps running.
+5. When that has deployed, log in again to get the new scope, and run an Investigation. It should end with `stored on the Desk as Investigation ...`:
+
+   ```bash
+   export ANTHROPIC_API_KEY=...
+   uv run oncall --desk https://<app name>.fly.dev/mcp --incident INC-1 --new-login
+   ```
+
+To change the password, reset it in Neon and repeat step 4. To turn storage off, remove the secret in both places. The Investigations stay in Neon:
+
+```bash
+gh secret delete DESK_DATABASE_URL
+fly secrets unset DESK_DATABASE_URL --app "$APP"
+```
+
 ### Size and cost
 
 `fly.toml` sets the machine size, the health check and the Scenario that is served. The idle cost target is under $10 a month (ADR-0005). The machine stops when nobody is calling, and Fly then bills only its disk, at $0.15 per GB a month. Left running all month, this size costs about $2. The first call after an idle spell waits for the machine to start.
+
+Neon's Free plan costs nothing and has 1 GB of storage. Its compute also stops when idle, after 5 minutes, and the next report wakes it. The health check never touches the database, so it can't keep it awake.
 
 ## Scenarios
 

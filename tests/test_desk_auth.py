@@ -167,8 +167,8 @@ async def test_a_new_tool_needs_lab_read_without_anyone_saying_so(
 ) -> None:
     build = desk_app.build_mcp_server
 
-    def build_with_one_more(*args: Any) -> MCPServer:
-        server = build(*args)
+    def build_with_one_more(*args: Any, **options: Any) -> MCPServer:
+        server = build(*args, **options)
 
         @server.tool()
         def added_later() -> str:  # pyright: ignore[reportUnusedFunction]

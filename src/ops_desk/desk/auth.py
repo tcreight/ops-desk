@@ -17,8 +17,8 @@ from urllib.parse import urlsplit
 # Every Lab tool needs this one. It is checked on the whole MCP endpoint, so a
 # tool added later needs it too without anyone remembering to say so.
 LAB_READ = "lab:read"
-# For storing Investigations (#11). Nothing uses it yet. No MCP tool will through
-# Phases 1 to 3, because every tool is read-only (ADR-0002).
+# For `POST /investigations` only. No MCP tool uses it, because every tool is
+# read-only (ADR-0002).
 INVESTIGATIONS_WRITE = "investigations:write"
 
 type AuthMode = Literal["required", "off"]

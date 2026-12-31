@@ -8,8 +8,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from mcp.server.transport_security import TransportSecuritySettings
 
-from ops_desk.desk.access_tokens import AnswerRefusals
+from ops_desk.desk.access_tokens import AnswerRefusals, AuthKitTokenVerifier, SigningKeys
 from ops_desk.desk.auth import AuthSettings
+from ops_desk.desk.investigation_routes import investigations_route
+from ops_desk.desk.investigation_store import InvestigationStore
 from ops_desk.desk.mcp_server import build_mcp_server
 from ops_desk.lab.backend import LabBackend
 
@@ -39,15 +41,29 @@ def _transport_security(allowed_hosts: Sequence[str]) -> TransportSecuritySettin
 
 
 def create_app(
-    lab: LabBackend, *, allowed_hosts: Sequence[str] = (), auth: AuthSettings | None = None
+    lab: LabBackend,
+    *,
+    allowed_hosts: Sequence[str] = (),
+    auth: AuthSettings | None = None,
+    store: InvestigationStore | None = None,
 ) -> FastAPI:
     """Build the Desk over `lab`. The Desk reaches the Lab only through it (ADR-0001).
 
     `allowed_hosts` are the public hostnames it is reached by, besides localhost.
     Without `auth`, anyone who can reach the Desk can use its tools; whether
-    that is acceptable is decided in `auth.choose_auth`.
+    that is acceptable is decided in `auth.choose_auth`. Without `store`, or
+    without `auth`, it stores no Investigations.
     """
-    mcp_server = build_mcp_server(lab, auth, MCP_PATH)
+    # RFC 8707's resource: AuthKit puts it in a token's `aud`. Built from the
+    # configured URL, never from the request, which reaches the Desk from Fly's
+    # proxy as plain HTTP.
+    resource = f"{auth.public_url}{MCP_PATH}" if auth else ""
+    # One verifier for both endpoints, so they share the signing keys and the
+    # limit on fetching them.
+    verifier = AuthKitTokenVerifier(auth, resource, SigningKeys(auth.jwks_url)) if auth else None
+    mcp_server = build_mcp_server(
+        lab, auth, resource, verifier, stores_investigations=store is not None
+    )
     # Stateless JSON: the Desk never pushes messages to a client, and every
     # call is a pure read of a frozen Lab (ADR-0003). With no session state,
     # any Desk instance can answer any request.
@@ -79,6 +95,8 @@ def create_app(
     @app.get(HEALTH_PATH)
     async def health() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         return {"status": "ok"}
+
+    app.router.routes.append(investigations_route(lab, store, verifier, resource))
 
     # The whole SDK app is mounted at the root, not at MCP_PATH. Mounting at
     # MCP_PATH makes `POST /mcp` answer 307 to `/mcp/`, which breaks clients
