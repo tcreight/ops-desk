@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
@@ -362,6 +363,40 @@ async def test_no_answer_says_who_reported_it(database: Database) -> None:
 )
 def test_an_error_is_shown_without_the_person(error: str, shown: str) -> None:
     assert without_the_person(error) == shown
+
+
+def test_a_long_error_does_not_take_long_to_clean() -> None:
+    # A search that starts again at each character of a long word is slow. This compares
+    # with a text that has no words, so the speed of the machine doesn't matter.
+    def fastest(error: str) -> float:
+        times: list[float] = []
+        for _ in range(3):
+            started = time.perf_counter()
+            without_the_person(error)
+            times.append(time.perf_counter() - started)
+        return min(times)
+
+    assert fastest("a" * 1_000_000) < 2.5 * fastest("," * 1_000_000)
+
+
+async def test_errors_are_cleaned_off_the_event_loop(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threads: list[threading.Thread] = []
+
+    def noting(error: str) -> str:
+        threads.append(threading.current_thread())
+        return without_the_person(error)
+
+    monkeypatch.setattr(investigation_reader, "without_the_person", noting)
+    calls = [a_call(result="no such host", is_error=True)]
+    address = await stored(database, tool_calls=calls, finding=None, failure="it broke")
+    async with visiting(database) as client:
+        for path, cleaned in (("/replay", 1), (address, 2), (f"{address}/tool-calls/1", 1)):
+            threads.clear()
+            assert (await client.get(path)).status_code == 200
+            assert len(threads) == cleaned
+            assert threading.current_thread() not in threads
 
 
 # --- Nothing stored is trusted --------------------------------------------------------------
@@ -734,6 +769,36 @@ async def test_pages_are_sent_compressed_to_whoever_takes_that(examples: Databas
     assert "Content-Encoding" not in large.headers
     assert small.text == large.text
     assert int(small.headers["Content-Length"]) * 2 < int(large.headers["Content-Length"])
+
+
+async def test_a_visitor_who_takes_nothing_compressed_gets_a_page_in_pieces(
+    database: Database,
+) -> None:
+    # A report this uniform is tiny compressed, so asking for it costs a visitor nothing.
+    # Whole copies for a few slow visitors would fill the machine's memory.
+    result = "x" * 3_000_000
+    address = await stored(database, tool_calls=[a_call(result=result)])
+    app = create_app(failing_disk(), store=InvestigationStore(database, SCENARIO))
+    for method, expected in (("GET", f"list_hosts {{}}\n\n{result}".encode()), ("HEAD", b"")):
+        sent: list[Any] = []
+
+        async def receive() -> dict[str, Any]:
+            await anyio.sleep_forever()
+            raise AssertionError
+
+        async def send(message: Any, sent: list[Any] = sent) -> None:
+            sent.append(message)
+
+        path = f"{address}/tool-calls/1"
+        scope: dict[str, Any] = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}
+        scope |= {"http_version": "1.1", "method": method, "scheme": "http", "path": path}
+        scope |= {"raw_path": path.encode(), "query_string": b"", "root_path": ""}
+        scope |= {"headers": [(b"host", b"desk.example")], "client": None, "server": None}
+        await app(scope, receive, send)
+        assert dict(sent[0]["headers"])[b"content-length"] == str(len(result) + 15).encode()
+        pieces = [message.get("body", b"") for message in sent[1:]]
+        assert b"".join(pieces) == expected
+        assert max(map(len, pieces)) <= replay_pages.PIECE_BYTES
 
 
 async def test_the_largest_investigation_there_can_be_has_a_page_of_limited_size(

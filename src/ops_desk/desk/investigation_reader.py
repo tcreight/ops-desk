@@ -6,6 +6,8 @@ Investigation. The rest is still untrusted: a client wrote it.
 
 Postgres itself refuses a write here, because every read is in a read-only
 transaction. As with storing, there is a connection for each read and no pool.
+
+Errors are cleaned in a thread. One can be megabytes long, and tool calls go on meanwhile.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
+from anyio import to_thread
 from psycopg.rows import DictRow, dict_row
 
 from ops_desk.desk.database import Database
@@ -120,9 +123,10 @@ class InvestigationReader:
                 },
             )
             rows = await cursor.fetchall()
-        return [InvestigationSummary(**_summary(row)) for row in rows[:PAGE_SIZE]], (
-            len(rows) > PAGE_SIZE
+        shown = await to_thread.run_sync(
+            lambda: [InvestigationSummary(**_summary(row)) for row in rows[:PAGE_SIZE]]
         )
+        return shown, len(rows) > PAGE_SIZE
 
     async def investigation(self, wanted: UUID) -> StoredInvestigation | None:
         async with self.reading() as cursor:
@@ -165,13 +169,19 @@ class InvestigationReader:
                     "longest_arguments": LONGEST_ARGUMENTS_BYTES,
                 },
             )
-            calls = [StoredToolCall(**_public_call(call)) for call in await cursor.fetchall()]
+            calls = await cursor.fetchall()
             await cursor.execute(
                 "SELECT turn, text FROM remarks WHERE investigation_id = %s ORDER BY turn",
                 [wanted],
             )
             remarks = {remark["turn"]: remark["text"] for remark in await cursor.fetchall()}
-        return StoredInvestigation(**_summary(row), calls=calls, remarks=remarks)
+        return await to_thread.run_sync(
+            lambda: StoredInvestigation(
+                **_summary(row),
+                calls=[StoredToolCall(**_public_call(call)) for call in calls],
+                remarks=remarks,
+            )
+        )
 
     async def tool_call_text(self, wanted: UUID, position: int) -> str | None:
         """One tool call in full: its name and arguments, an empty line, and its result."""
@@ -186,7 +196,7 @@ class InvestigationReader:
             )
             if (row := await cursor.fetchone()) is None:
                 return None
-        call = _public_call(row)
+        call = await to_thread.run_sync(_public_call, row)
         return f"{call['name']} {call['arguments']}\n\n{call['result']}"
 
 
@@ -228,9 +238,10 @@ _IDENTIFYING = (
     (re.compile(r"\bthe Desk at https?://\S+"), "the Desk"),
     # A home directory has their name in it.
     (re.compile(r"(?:/home|/Users|[A-Za-z]:\\Users)[/\\][^\s/\\]+"), "(home)"),
-    # WorkOS ids, and email addresses.
+    # WorkOS ids, and email addresses. An address is only looked for where a word starts and
+    # `++` never gives back what it took, or a long word would be searched again and again.
     (re.compile(r"\b(?:user|org|client|session)_[A-Za-z0-9]{8,}"), "(id)"),
-    (re.compile(r"[\w.+-]{1,64}@[\w-]{1,63}\.[\w.-]{1,190}"), "(email address)"),
+    (re.compile(r"(?<![\w.+-])[\w.+-]++@[\w-]{1,63}\.[\w.-]{1,190}"), "(email address)"),
 )
 
 

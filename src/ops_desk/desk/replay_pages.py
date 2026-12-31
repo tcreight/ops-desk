@@ -15,8 +15,9 @@ import gzip
 import hashlib
 import re
 import time
+import zlib
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from importlib.resources import files
 from typing import Any, cast
@@ -26,7 +27,7 @@ import anyio
 import psycopg
 from jinja2 import Environment, PackageLoader, StrictUndefined
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
@@ -53,6 +54,8 @@ INVESTIGATION_LASTS_SECONDS = 600
 # What is kept takes at most the product of these: 8 MB. A usual page takes about 10 kB.
 MOST_PAGES_KEPT = 32
 LARGEST_PAGE_KEPT = 256 * 1024
+# A page is unpacked this much at a time, for whoever doesn't take it compressed.
+PIECE_BYTES = 64 * 1024
 # Skipping rows takes the database longer the further back it goes.
 LAST_PAGE = 500
 
@@ -111,6 +114,8 @@ class _Page:
     """An answer, compressed. That makes these pages about three times smaller."""
 
     compressed: bytes
+    # Before compressing.
+    size: int
     status: int = 200
     media_type: str = "text/html"
     # How long it may be used again. 0 is for this request only.
@@ -120,7 +125,22 @@ class _Page:
 def _page(
     text: str, *, status: int = 200, media_type: str = "text/html", lasts_seconds: int = 0
 ) -> _Page:
-    return _Page(gzip.compress(text.encode(), compresslevel=5), status, media_type, lasts_seconds)
+    body = text.encode()
+    compressed = gzip.compress(body, compresslevel=5)
+    return _Page(compressed, len(body), status, media_type, lasts_seconds)
+
+
+async def _unpacked(page: _Page) -> AsyncGenerator[bytes]:
+    """The page in pieces, each made when the visitor has taken the one before.
+
+    A few kB can unpack to megabytes. A whole copy for each slow visitor would fill
+    the machine's memory.
+    """
+    unpacker = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16)  # 16 means gzip.
+    rest = page.compressed
+    while piece := unpacker.decompress(rest, PIECE_BYTES):
+        yield piece
+        rest = unpacker.unconsumed_tail
 
 
 def _message(status: int, title: str, text: str, *, try_again: bool = False) -> _Page:
@@ -210,12 +230,16 @@ class _ReadOnly:
             headers["Allow"] = "GET, HEAD"
         if page.status == 503:
             headers["Retry-After"] = "5"
-        body = page.compressed
+        media_type = f"{page.media_type}; charset=utf-8"
         if "gzip" in request.headers.get("Accept-Encoding", ""):
             headers["Content-Encoding"] = "gzip"
+            response = Response(page.compressed, page.status, headers, media_type)
         else:
-            body = gzip.decompress(body)
-        response = Response(body, page.status, headers, f"{page.media_type}; charset=utf-8")
+            headers["Content-Length"] = str(page.size)
+            if request.method == "HEAD":
+                response = Response(None, page.status, headers, media_type)
+            else:
+                response = StreamingResponse(_unpacked(page), page.status, headers, media_type)
         await response(scope, receive, send)
 
 

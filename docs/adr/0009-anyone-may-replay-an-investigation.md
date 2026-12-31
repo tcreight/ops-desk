@@ -9,7 +9,7 @@ Every stored Investigation has a public page on the Desk, at `/replay`, that nee
 - **Nobody who reported an Investigation is named.** Their user id is never read. The agent's own error texts can quote it, or the directory a login is kept in, so those are cleaned as they are read (`investigation_reader.py`).
 - **Postgres refuses writes from the pages.** Each read is a read-only transaction. The pages answer only GET and HEAD.
 - **Stored text is untrusted.** It is always escaped and never read as Markdown or HTML, and the Content-Security-Policy allows no script and nothing from elsewhere.
-- **The tools come first.** One page is made at a time, off the event loop, from at most 512 kB of tool results. A longer result has a plain-text page of its own. A page is kept in memory for a while, a minute for the list and ten for an Investigation, so a popular link doesn't keep the database awake. Somebody who tries still can: then Neon's Free plan runs out of hours and the pages answer 503, while the tools go on working.
+- **The tools come first.** One page is made at a time, off the event loop, from at most 512 kB of tool results. A longer result has a plain-text page of its own. Pages are kept compressed, and unpacked a piece at a time for a visitor who doesn't take that. A page is kept in memory for a while, a minute for the list and ten for an Investigation, so a popular link doesn't keep the database awake. Somebody who tries still can: then Neon's Free plan runs out of hours and the pages answer 503, while the tools go on working.
 - **An Investigation that is deleted from the database** can still be seen for up to ten minutes here, and as long again in a browser.
 
 ## Considered Options
