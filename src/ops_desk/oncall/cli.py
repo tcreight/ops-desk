@@ -85,20 +85,36 @@ async def investigate_on_desk(args: OncallArgs, model: Model) -> Investigation:
         return await investigate(args.incident_id, desk, model, args.config)
 
 
+async def _investigate_with_claude(args: OncallArgs, api_key: str) -> Investigation:
+    async with ClaudeModel(args.config.model, api_key) as model:
+        return await investigate_on_desk(args, model)
+
+
+def _print(investigation: Investigation) -> None:
+    try:
+        sys.stdout.write(render(investigation))
+        sys.stdout.flush()
+    except KeyboardInterrupt:
+        # The record is finished and paid for. There's no telling how much of
+        # it got out, so print it again in full; a second Ctrl-C does stop it.
+        sys.stdout.write("\n" + render(investigation))
+        sys.stdout.flush()
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     try:
-        model = ClaudeModel(args.config.model, api_key_from(os.environ))
-        investigation = asyncio.run(investigate_on_desk(args, model))
+        api_key = api_key_from(os.environ)
+        investigation = asyncio.run(_investigate_with_claude(args, api_key))
+        _print(investigation)
     except CannotInvestigateError as error:
         sys.stderr.write(f"oncall: {error}\n")
         raise SystemExit(EXIT_NOT_STARTED) from error
     except KeyboardInterrupt as error:
         # Ctrl-C before there was an Incident to record anything about, or a
-        # second one while the agent was closing its connection.
+        # second one while the agent was closing its connections or printing.
         sys.stderr.write("oncall: interrupted\n")
         raise SystemExit(EXIT_INTERRUPTED) from error
-    sys.stdout.write(render(investigation))
     if investigation.finding is None:
         raise SystemExit(EXIT_NO_FINDING)
 

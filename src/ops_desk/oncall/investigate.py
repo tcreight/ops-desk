@@ -34,12 +34,13 @@ async def investigate(
     config: AgentConfig,
     clock: Clock = time.monotonic,
 ) -> Investigation:
-    """Run one Investigation, starting by reading its Incident from the Desk.
+    """Read an Incident from the Desk and run one Investigation of it.
 
-    Without an id, it takes the Desk's only Incident. Raises
-    `CannotInvestigateError` if there is no Incident to investigate. After that
-    it always returns the record, even if the Investigation fails or is
-    cancelled, because the tool calls and tokens were spent either way.
+    Without an id, it takes the Desk's only Incident. If there is no such
+    Incident, no Investigation starts and it raises `CannotInvestigateError`.
+    Once one has started, it always returns the record, even if the
+    Investigation fails or is cancelled, because the tool calls and tokens were
+    spent either way. Reading the Incident is the record's first tool call.
     """
     started = clock()
     progress = _Progress(desk, config.max_tool_calls, clock)

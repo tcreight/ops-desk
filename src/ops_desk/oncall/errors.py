@@ -8,8 +8,8 @@ class OncallError(Exception):
 
 
 class CannotInvestigateError(OncallError):
-    """The Investigation never started: no key, no Desk or no such Incident."""
+    """No Investigation started: there was no key, no Desk or no such Incident."""
 
 
 class InvestigationStoppedError(OncallError):
-    """The Investigation started but ended without a Finding."""
+    """An Investigation started but ended without a Finding."""

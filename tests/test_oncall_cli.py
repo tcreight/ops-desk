@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import io
 import os
 import signal
 import threading
@@ -54,9 +55,10 @@ async def desk_url() -> AsyncIterator[str]:
 
 
 def use_script(monkeypatch: pytest.MonkeyPatch, model: ScriptedModel) -> None:
-    def build(name: str, api_key: str) -> ScriptedModel:
+    @asynccontextmanager
+    async def build(name: str, api_key: str) -> AsyncGenerator[ScriptedModel]:
         model.name = name
-        return model
+        yield model
 
     monkeypatch.setattr(cli, "ClaudeModel", build)
 
@@ -121,16 +123,14 @@ async def test_the_real_adapter_runs_end_to_end_and_never_shows_the_key(
     api = Api(
         message(TOOL_USE, stop_reason="tool_use"), message(text(NOTHING_WRONG.model_dump_json()))
     )
-    monkeypatch.setattr(
-        cli,
-        "ClaudeModel",
-        functools.partial(ClaudeModel, http_client=client_answering(api.handle)),
-    )
+    http_client = client_answering(api.handle)
+    monkeypatch.setattr(cli, "ClaudeModel", functools.partial(ClaudeModel, http_client=http_client))
     assert await oncall("--desk", desk_url) == 0
     captured = capsys.readouterr()
     assert "Nothing is wrong." in captured.out
     assert "198.51.100.11" in api.requests[1]["messages"][2]["content"][0]["content"]
     assert FAKE_KEY not in captured.out + captured.err
+    assert http_client.is_closed
 
 
 async def test_the_record_never_holds_the_key(desk_url: str) -> None:
@@ -208,6 +208,39 @@ def test_ctrl_c_before_the_incident_is_read_is_one_line(
         cli.main([])
     assert raised.value.code == 130
     assert capsys.readouterr().err == "oncall: interrupted\n"
+
+
+class InterruptedOutput(io.StringIO):
+    """Output that Ctrl-C cuts off part way, a given number of times."""
+
+    def __init__(self, interrupts: int) -> None:
+        super().__init__()
+        self._interrupts = interrupts
+
+    def write(self, text: str) -> int:
+        if self._interrupts:
+            self._interrupts -= 1
+            super().write(text[:20])
+            raise KeyboardInterrupt
+        return super().write(text)
+
+
+@pytest.mark.parametrize(("interrupts", "exit_code"), [(1, 0), (2, 130)])
+async def test_ctrl_c_while_printing_still_prints_the_whole_record_once(
+    desk_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    interrupts: int,
+    exit_code: int,
+) -> None:
+    use_script(monkeypatch, ScriptedModel(SAMPLE_SCRIPT))
+    output = InterruptedOutput(interrupts)
+    monkeypatch.setattr("sys.stdout", output)
+    assert await oncall("--desk", desk_url) == exit_code
+    printed_in_full = output.getvalue().count("# Time to diagnose")
+    # A second Ctrl-C means it: stop, but still without a traceback.
+    assert printed_in_full == (1 if interrupts == 1 else 0)
+    assert capsys.readouterr().err == ("" if interrupts == 1 else "oncall: interrupted\n")
 
 
 # --- Not starting at all: exit 2, one line on stderr, no model call -----------

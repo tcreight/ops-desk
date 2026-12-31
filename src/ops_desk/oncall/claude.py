@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
-from json import JSONDecodeError
-from typing import Any
+from types import TracebackType
+from typing import Annotated, Any, Literal, Self
 
 import anthropic
 from anthropic.types import (
@@ -13,7 +14,17 @@ from anthropic.types import (
     TextBlockParam,
     ToolParam,
     ToolResultBlockParam,
-    Usage,
+)
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    JsonValue,
+    StrictInt,
+    StrictStr,
+    Tag,
+    ValidationError,
 )
 
 from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
@@ -50,6 +61,11 @@ def api_key_from(environment: Mapping[str, str]) -> str:
 
 
 class ClaudeModel:
+    """Use it with `async with`, which closes its connections at the end.
+
+    One model can serve any number of Investigations before that.
+    """
+
     def __init__(
         self,
         name: str,
@@ -58,6 +74,17 @@ class ClaudeModel:
     ) -> None:
         self._name = name
         self._client = anthropic.AsyncAnthropic(api_key=api_key, http_client=http_client)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self._client.close()
 
     @property
     def name(self) -> str:
@@ -144,7 +171,7 @@ class ClaudeConversation:
                 cache_control={"type": "ephemeral"},
                 messages=self._messages,
             )
-        except (JSONDecodeError, UnicodeDecodeError) as error:
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
             # A 200 whose body is broken. The SDK lets these through as they are.
             raise InvestigationStoppedError(_UNREADABLE) from error
         except anthropic.AuthenticationError as error:
@@ -169,57 +196,130 @@ class ClaudeConversation:
             raise InvestigationStoppedError(f"the model API failed: {error.message}") from error
 
 
-def _turn_from(response: Message) -> ModelTurn:
+class _Read(BaseModel):
+    """Base for the parts of a response the agent reads. Other fields are ignored.
+
+    The SDK doesn't check a 200 against its types: an HTML page arrives as a
+    string, a missing field as None and a wrong type as it is. So everything
+    the agent uses is declared, and checked, here.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+_Name = Annotated[StrictStr, Field(min_length=1)]
+_Count = Annotated[StrictInt, Field(ge=0)]
+
+
+class _TextBlock(_Read):
+    type: Literal["text"]
+    text: StrictStr
+
+
+class _ToolUseBlock(_Read):
+    type: Literal["tool_use"]
+    id: _Name
+    name: _Name
+    input: dict[StrictStr, JsonValue]
+
+
+class _OtherBlock(_Read):
+    """Thinking, or a kind added later. It is sent back but not read."""
+
+    type: StrictStr
+
+
+def _block_kind(block: object) -> str:
+    kind = getattr(block, "type", None)
+    return kind if kind in ("text", "tool_use") else "other"
+
+
+_Block = Annotated[
+    Annotated[_TextBlock, Tag("text")]
+    | Annotated[_ToolUseBlock, Tag("tool_use")]
+    | Annotated[_OtherBlock, Tag("other")],
+    Discriminator(_block_kind),
+]
+
+
+class _Usage(_Read):
+    # Leaves out cached tokens; they are counted apart.
+    input_tokens: _Count
+    cache_creation_input_tokens: _Count | None
+    cache_read_input_tokens: _Count | None
+    output_tokens: _Count
+
+
+class _StopDetails(_Read):
+    category: StrictStr | None
+
+
+class _Response(_Read):
+    content: list[_Block]
+    stop_reason: StrictStr | None
+    stop_details: _StopDetails | None
+    usage: _Usage
+
+    @property
+    def refusal_category(self) -> str | None:
+        return self.stop_details.category if self.stop_details is not None else None
+
+
+def _check_it_can_be_sent_back(message: Message) -> None:
+    """Refuse text or numbers that parse from JSON but can't be written to it.
+
+    Half of a surrogate pair and NaN are the two. Every block goes back to the
+    API on the next request, even those the agent doesn't read, so one of these
+    would crash that request.
+    """
     try:
-        return _read_turn(response)
-    except (AttributeError, TypeError, ValueError) as error:
-        # The SDK doesn't check a 200 against its types: an HTML page arrives
-        # as a string, and missing fields as None.
+        # No warnings: pydantic would print one for each block type it doesn't know.
+        contents = message.to_dict(warnings=False)
+        json.dumps(contents, ensure_ascii=False, allow_nan=False).encode()
+    except ValueError as error:
         raise InvestigationStoppedError(_UNREADABLE) from error
 
 
-def _read_turn(response: Message) -> ModelTurn:
-    texts = [block.text for block in response.content if block.type == "text"]
+def _turn_from(message: Message) -> ModelTurn:
+    try:
+        response = _Response.model_validate(message)
+    except ValidationError as error:
+        raise InvestigationStoppedError(_UNREADABLE) from error
+    _check_it_can_be_sent_back(message)
+    texts = [block.text for block in response.content if isinstance(block, _TextBlock)]
     return ModelTurn(
         # Claude may write a remark before its structured output, so that is in
         # the last text block.
         text=texts[-1] if texts else "",
-        usage=_tokens_from(response.usage),
+        usage=TokenUsage(
+            uncached_input=response.usage.input_tokens,
+            cache_write=response.usage.cache_creation_input_tokens or 0,
+            cache_read=response.usage.cache_read_input_tokens or 0,
+            output=response.usage.output_tokens,
+        ),
         tool_requests=tuple(
             ToolRequest(block.id, block.name, block.input)
             for block in response.content
-            if block.type == "tool_use"
+            if isinstance(block, _ToolUseBlock)
         ),
         cut_short=_why_cut_short(response),
         billed=_is_billed(response),
     )
 
 
-def _tokens_from(usage: Usage) -> TokenUsage:
-    # The API's `input_tokens` leaves out cached tokens; they are counted apart.
-    return TokenUsage(
-        uncached_input=usage.input_tokens,
-        cache_write=usage.cache_creation_input_tokens or 0,
-        cache_read=usage.cache_read_input_tokens or 0,
-        output=usage.output_tokens,
-    )
-
-
-def _is_billed(response: Message) -> bool:
+def _is_billed(response: _Response) -> bool:
     """Whether Anthropic charges for this turn. Usage is reported either way."""
     if response.stop_reason != "refusal" or response.content:
         return True
-    category = response.stop_details.category if response.stop_details is not None else None
-    return category not in _UNBILLED_REFUSALS
+    return response.refusal_category not in _UNBILLED_REFUSALS
 
 
-def _why_cut_short(response: Message) -> str | None:
+def _why_cut_short(response: _Response) -> str | None:
     match response.stop_reason:
         case "end_turn" | "tool_use":
             return None
         case "refusal":
-            details = response.stop_details
-            category = details.category if details is not None else None
+            category = response.refusal_category
             return "the model refused to continue" + (
                 f" (category: {category})" if category else ""
             )

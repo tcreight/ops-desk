@@ -14,8 +14,8 @@ def _not_blank(text: str) -> str:
     return text.strip()
 
 
-# A validator, not `min_length`: the Finding's JSON schema goes to the model
-# API, and structured outputs reject string length limits.
+# A validator, not `min_length`, which would let a string of spaces through. The
+# model API doesn't enforce length limits either, so this is the only check.
 _Text = Annotated[str, AfterValidator(_not_blank)]
 
 

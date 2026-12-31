@@ -198,13 +198,84 @@ async def test_only_some_refusals_are_billed(
         httpx2.Response(200, content=b"", headers={"content-type": "application/json"}),
         httpx2.Response(200, json={}),
         httpx2.Response(200, json=[]),
-        httpx2.Response(200, json={**message(), "usage": None}),
     ],
-    ids=["html", "cut-off-json", "not-utf-8", "empty", "no-fields", "a-list", "no-usage"],
+    ids=["html", "cut-off-json", "not-utf-8", "empty", "no-fields", "a-list"],
 )
 async def test_an_unreadable_success_is_a_failure_not_a_crash(response: httpx2.Response) -> None:
     failure = await failure_from(lambda _: response)
     assert failure == "the model API sent a response the agent can't read"
+
+
+def without(field: str, block: dict[str, Any]) -> dict[str, Any]:
+    return {name: value for name, value in block.items() if name != field}
+
+
+def with_tokens(**counts: Any) -> dict[str, Any]:
+    reply = message(text("{}"))
+    return {**reply, "usage": {**reply["usage"], **counts}}
+
+
+def refusal(details: Any) -> dict[str, Any]:
+    return message(stop_reason="refusal", stop_details=details)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(message({**TOOL_USE, "input": None}), id="tool-input-null"),
+        pytest.param(message({**TOOL_USE, "input": "pve-1"}), id="tool-input-string"),
+        pytest.param(message({**TOOL_USE, "input": ["pve-1"]}), id="tool-input-list"),
+        pytest.param(message({**TOOL_USE, "input": {"a": "\ud800"}}), id="tool-input-not-text"),
+        pytest.param(message({**TOOL_USE, "input": {"a": float("nan")}}), id="tool-input-nan"),
+        pytest.param(message({**THINKING, "thinking": "\ud800"}), id="thinking-not-text"),
+        pytest.param(message(without("input", TOOL_USE)), id="tool-input-missing"),
+        pytest.param(message(without("name", TOOL_USE)), id="tool-name-missing"),
+        pytest.param(message({**TOOL_USE, "name": 3}), id="tool-name-number"),
+        pytest.param(message({**TOOL_USE, "name": ""}), id="tool-name-empty"),
+        pytest.param(message(without("id", TOOL_USE)), id="tool-id-missing"),
+        pytest.param(message({**TOOL_USE, "id": ""}), id="tool-id-empty"),
+        pytest.param(message(text("{}"), TOOL_USE, without("id", TOOL_USE)), id="one-bad-block"),
+        pytest.param(message({"type": "text"}), id="text-missing"),
+        pytest.param(message({"type": "text", "text": 3}), id="text-number"),
+        pytest.param(message({"text": "no type"}), id="block-type-missing"),
+        pytest.param({**message(), "content": ["words"]}, id="block-not-an-object"),
+        pytest.param({**message(), "content": "words"}, id="content-string"),
+        pytest.param({**message(), "content": None}, id="content-null"),
+        pytest.param({**message(), "usage": None}, id="usage-null"),
+        pytest.param(with_tokens(output_tokens=None), id="tokens-null"),
+        pytest.param(with_tokens(output_tokens="7"), id="tokens-string"),
+        pytest.param(with_tokens(input_tokens=-5), id="tokens-negative"),
+        pytest.param(with_tokens(cache_read_input_tokens="x"), id="cached-tokens-string"),
+        pytest.param(message(stop_reason=3), id="stop-reason-number"),  # pyright: ignore[reportArgumentType]
+        pytest.param(refusal("cyber"), id="stop-details-string"),
+        pytest.param(refusal({"category": ["cyber"]}), id="refusal-category-list"),
+        pytest.param(
+            {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}},
+            id="an-error-as-a-200",
+        ),
+    ],
+)
+async def test_a_malformed_message_is_a_failure_not_a_crash(reply: dict[str, Any]) -> None:
+    # json.dumps, because httpx2 refuses to encode NaN or half a character.
+    body = json.dumps(reply)
+    json_type = {"content-type": "application/json"}
+    failure = await failure_from(lambda _: httpx2.Response(200, content=body, headers=json_type))
+    assert failure == "the model API sent a response the agent can't read"
+
+
+@pytest.mark.filterwarnings("error")
+async def test_fields_and_blocks_the_agent_does_not_know_are_ignored() -> None:
+    reply = message({"type": "added_later", "x": 1}, text("{}"), added_later=True)
+    turn = await Api(reply).start().send(text="investigate")
+    assert turn.text == "{}"
+    assert turn.cut_short is None
+
+
+async def test_the_models_connections_are_closed() -> None:
+    http_client = client_answering(lambda _: httpx2.Response(200))
+    async with ClaudeModel("claude-sonnet-5-5", FAKE_KEY, http_client):
+        assert not http_client.is_closed
+    assert http_client.is_closed
 
 
 async def failure_from(handler: Callable[[httpx2.Request], httpx2.Response]) -> str:

@@ -63,7 +63,7 @@ class IncidentOnlyDesk:
         raise NotImplementedError
 
 
-async def run(
+async def investigate_inc_1(
     desk: DeskConnection, model: ScriptedModel, max_tool_calls: int = 30
 ) -> Investigation:
     # Each reading of this clock is a quarter of a second after the last.
@@ -77,7 +77,7 @@ async def test_an_investigation_records_everything_it_did(desk: DeskConnection) 
     model = ScriptedModel(
         [asks(("get_host", {"name": "pve-3"})), asks(("list_hosts", {})), concludes()]
     )
-    investigation = await run(desk, model)
+    investigation = await investigate_inc_1(desk, model)
     assert investigation.incident.id == "INC-1"
     assert investigation.model == "claude-sonnet-5-5"
     assert investigation.finding == NOTHING_WRONG
@@ -102,7 +102,7 @@ async def test_the_model_gets_the_prompt_the_incident_and_the_desks_tools(
     desk: DeskConnection,
 ) -> None:
     model = ScriptedModel([concludes()])
-    await run(desk, model, max_tool_calls=7)
+    await investigate_inc_1(desk, model, max_tool_calls=7)
     assert model.system == SYSTEM_PROMPT
     assert model.output_schema == Finding.model_json_schema()
     assert {tool.name for tool in model.tools} >= {"get_incident", "search_logs", "list_hosts"}
@@ -116,7 +116,7 @@ async def test_several_tool_calls_in_one_turn_are_answered_together(desk: DeskCo
     model = ScriptedModel(
         [asks(("get_host", {"name": "pve-1"}), ("get_host", {"name": "pve-2"})), concludes()]
     )
-    await run(desk, model)
+    await investigate_inc_1(desk, model)
     replies = model.sent[1].tool_replies
     assert [reply.request_id for reply in replies] == ["call-1", "call-2"]
     assert [json.loads(reply.text)["name"] for reply in replies] == ["pve-1", "pve-2"]
@@ -124,7 +124,7 @@ async def test_several_tool_calls_in_one_turn_are_answered_together(desk: DeskCo
 
 async def test_a_tool_error_goes_back_to_the_model_as_an_error(desk: DeskConnection) -> None:
     model = ScriptedModel([asks(("get_host", {"name": "pve-9"})), concludes()])
-    investigation = await run(desk, model)
+    investigation = await investigate_inc_1(desk, model)
     (reply,) = model.sent[1].tool_replies
     assert reply.is_error
     assert "host 'pve-9' is not modeled" in reply.text
@@ -136,7 +136,7 @@ async def test_a_tool_that_does_not_exist_is_an_error_the_model_can_correct(
     desk: DeskConnection,
 ) -> None:
     model = ScriptedModel([asks(("restart_container", {"name": "media"})), concludes()])
-    investigation = await run(desk, model)
+    investigation = await investigate_inc_1(desk, model)
     (reply,) = model.sent[1].tool_replies
     assert reply.is_error
     assert "There is no tool 'restart_container'" in reply.text
@@ -151,7 +151,7 @@ async def test_a_tool_that_does_not_exist_is_an_error_the_model_can_correct(
 async def test_running_out_of_tool_calls_still_ends_in_a_finding(desk: DeskConnection) -> None:
     host = ("get_host", {"name": "pve-1"})
     model = ScriptedModel([asks(host), asks(host, host, host), concludes()])
-    investigation = await run(desk, model, max_tool_calls=3)
+    investigation = await investigate_inc_1(desk, model, max_tool_calls=3)
     assert len(investigation.tool_calls) == 3
     last = model.sent[-1]
     # Every request is answered, including those that were never sent.
@@ -165,14 +165,14 @@ async def test_running_out_of_tool_calls_still_ends_in_a_finding(desk: DeskConne
 
 async def test_the_model_may_call_tools_until_the_limit(desk: DeskConnection) -> None:
     model = ScriptedModel([asks(("list_hosts", {})), concludes()])
-    investigation = await run(desk, model, max_tool_calls=3)
+    investigation = await investigate_inc_1(desk, model, max_tool_calls=3)
     assert [sent.may_call_tools for sent in model.sent] == [True, True]
     assert not investigation.used_every_tool_call
 
 
 async def test_asking_for_tools_after_the_limit_is_a_failure(desk: DeskConnection) -> None:
     call = asks(("list_hosts", {}))
-    investigation = await run(desk, ScriptedModel([call, call]), max_tool_calls=2)
+    investigation = await investigate_inc_1(desk, ScriptedModel([call, call]), max_tool_calls=2)
     assert investigation.finding is None
     assert investigation.failure == "the model kept asking for tools after the tool-call limit"
     assert len(investigation.tool_calls) == 2
@@ -188,7 +188,7 @@ def test_the_limit_must_allow_a_tool_call() -> None:
 
 async def test_a_turn_cut_short_runs_none_of_its_tool_calls(desk: DeskConnection) -> None:
     cut = ModelTurn("", DEFAULT_USAGE, asks(("list_hosts", {})).tool_requests, cut_short="cut off")
-    investigation = await run(desk, ScriptedModel([cut]))
+    investigation = await investigate_inc_1(desk, ScriptedModel([cut]))
     assert investigation.failure == "cut off"
     assert [call.name for call in investigation.tool_calls] == ["get_incident"]
     # The tokens were still spent.
@@ -197,14 +197,14 @@ async def test_a_turn_cut_short_runs_none_of_its_tool_calls(desk: DeskConnection
 
 async def test_losing_the_model_keeps_the_record_so_far(desk: DeskConnection) -> None:
     script = [asks(("list_hosts", {})), InvestigationStoppedError("couldn't reach the model API")]
-    investigation = await run(desk, ScriptedModel(script))
+    investigation = await investigate_inc_1(desk, ScriptedModel(script))
     assert investigation.failure == "couldn't reach the model API"
     assert len(investigation.tool_calls) == 2
     assert investigation.time_to_diagnose.tokens == DEFAULT_USAGE
 
 
 @pytest.mark.parametrize(
-    ("answer", "problem"),
+    ("last_turn", "problem"),
     [
         ("", "Invalid JSON"),
         ("The disk looks fine.", "Invalid JSON"),
@@ -214,9 +214,11 @@ async def test_losing_the_model_keeps_the_record_so_far(desk: DeskConnection) ->
     ],
 )
 async def test_a_last_turn_that_is_not_a_finding_is_a_failure(
-    desk: DeskConnection, answer: str, problem: str
+    desk: DeskConnection, last_turn: str, problem: str
 ) -> None:
-    investigation = await run(desk, ScriptedModel([ModelTurn(answer, DEFAULT_USAGE)]))
+    investigation = await investigate_inc_1(
+        desk, ScriptedModel([ModelTurn(last_turn, DEFAULT_USAGE)])
+    )
     assert investigation.finding is None
     assert investigation.failure is not None
     assert problem in investigation.failure
@@ -242,7 +244,9 @@ async def test_an_interrupted_tool_call_is_still_recorded() -> None:
 
 async def test_an_unbilled_turn_is_counted_but_costs_nothing(desk: DeskConnection) -> None:
     refused = ModelTurn("", DEFAULT_USAGE, cut_short="refused", billed=False)
-    investigation = await run(desk, ScriptedModel([asks(("list_hosts", {})), refused]))
+    investigation = await investigate_inc_1(
+        desk, ScriptedModel([asks(("list_hosts", {})), refused])
+    )
     spent = investigation.time_to_diagnose
     assert spent.tokens == DEFAULT_USAGE + DEFAULT_USAGE
     assert spent.cost_usd == cost_usd("claude-sonnet-5-5", DEFAULT_USAGE)
@@ -285,7 +289,7 @@ def test_cost_counts_each_kind_of_token_at_its_own_rate() -> None:
 
 
 async def test_a_model_without_a_known_price_has_an_unknown_cost(desk: DeskConnection) -> None:
-    investigation = await run(desk, ScriptedModel([concludes()], name="claude-next"))
+    investigation = await investigate_inc_1(desk, ScriptedModel([concludes()], name="claude-next"))
     assert investigation.time_to_diagnose.cost_usd is None
     assert "Cost:          unknown (no price on record for claude-next)" in render(investigation)
 
@@ -316,15 +320,13 @@ def test_the_findings_schema_suits_structured_outputs() -> None:
     schema = Finding.model_json_schema()
     assert schema["additionalProperties"] is False
     assert schema["required"] == ["evidence", "diagnosis", "recommended_actions"]
-    # Structured outputs reject length limits.
-    assert "minLength" not in json.dumps(schema)
 
 
 # --- The printed report --------------------------------------------------------
 
 
 async def test_the_report_has_every_section(desk: DeskConnection) -> None:
-    report = render(await run(desk, ScriptedModel([concludes()])))
+    report = render(await investigate_inc_1(desk, ScriptedModel([concludes()])))
     headings = [line for line in report.splitlines() if line.startswith("#")]
     assert headings == [
         "# Tool calls",
@@ -339,5 +341,5 @@ async def test_the_report_has_every_section(desk: DeskConnection) -> None:
 
 
 async def test_the_readme_sample_is_what_the_agent_prints(desk: DeskConnection) -> None:
-    report = render(await run(desk, ScriptedModel(SAMPLE_SCRIPT)))
+    report = render(await investigate_inc_1(desk, ScriptedModel(SAMPLE_SCRIPT)))
     assert f"```text\n{report}```" in README.read_text(), report
