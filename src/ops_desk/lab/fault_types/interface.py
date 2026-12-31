@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -20,6 +21,9 @@ class FaultSite:
     # Already seeded from the Scenario's seed. It is the only allowed source of
     # variation: no wall clock, no hash() and no iterating over sets.
     rng: random.Random
+    # A separate stream for each other subject the Fault touches, by name. Using
+    # `rng` for those would let one container's change rewrite its neighbours.
+    rng_for: Callable[[str], random.Random]
     # Every series in the Lab before this Fault, one value per `timeline.samples`.
     metrics: SeriesValues
 

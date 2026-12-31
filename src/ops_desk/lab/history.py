@@ -10,6 +10,7 @@ import random
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 from ops_desk.lab.errors import InvalidWindowError, NotModeledError
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES, FaultSite, Symptoms
@@ -84,7 +85,7 @@ class History:
             for line in self.logs
             if start <= line.at <= end
             and (subject is None or line.subject == subject)
-            and wanted in f"{line.source}: {line.message}".casefold()
+            and wanted in f"{line.level} {line.source}: {line.message}".casefold()
         )
         return LogSearchResult(start=start, end=end, lines=lines)
 
@@ -136,6 +137,7 @@ def generate_history(scenario: Scenario) -> History:
                 rack=rack,
                 timeline=timeline,
                 rng=_rng(scenario.seed, "fault", fault.type, fault.target),
+                rng_for=partial(_rng, scenario.seed, "fault", fault.type, fault.target),
                 metrics=metrics,
             )
         )

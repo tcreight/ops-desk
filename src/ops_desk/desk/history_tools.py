@@ -89,7 +89,8 @@ def add_history_tools(server: MCPServer, lab: LabBackend, annotations: ToolAnnot
         text: Annotated[
             str | None,
             Field(
-                description="Only lines whose source or message contains this text, ignoring case."
+                description="Only lines whose level (info, warning or error), source or message "
+                "contains this text, ignoring case."
             ),
         ] = None,
         start: _Start = None,

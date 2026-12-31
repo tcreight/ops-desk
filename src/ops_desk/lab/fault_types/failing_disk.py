@@ -8,6 +8,7 @@ errors, and the containers on that host wait longer for the disk.
 from __future__ import annotations
 
 import math
+import random
 from datetime import datetime, timedelta
 
 from ops_desk.lab.fault_types.interface import FaultSite, Symptoms
@@ -67,12 +68,23 @@ class FailingDisk:
             if container.host != host:
                 continue
             key = SeriesKey(container.name, "io_wait_percent")
-            added_wait = rng.uniform(25, 60)
+            container_rng = site.rng_for(container.name)
+            added_wait = container_rng.uniform(25, 60)
             metrics[key] = tuple(
-                round(min(healthy + added_wait * p * p * rng.uniform(0.85, 1.15), _MAX_PERCENT), 1)
+                round(
+                    min(
+                        healthy + added_wait * p * p * container_rng.uniform(0.85, 1.15),
+                        _MAX_PERCENT,
+                    ),
+                    1,
+                )
                 for healthy, p in zip(site.metrics[key], progress, strict=True)
             )
-            logs.extend(_slow_write_lines(site, container.name, container.service, onset))
+            logs.extend(
+                _slow_write_lines(
+                    container_rng, container.name, container.service, onset, timeline.end
+                )
+            )
         return Symptoms(metrics=metrics, logs=tuple(logs))
 
 
@@ -136,16 +148,16 @@ def _kernel_lines(site: FaultSite, onset: datetime) -> list[LogLine]:
 
 
 def _slow_write_lines(
-    site: FaultSite, container: str, service: str, onset: datetime
+    rng: random.Random, container: str, service: str, onset: datetime, end: datetime
 ) -> list[LogLine]:
     """A few slow writes from one container, all in the worse half of the decline."""
     return [
         LogLine(
-            at=_time_at(site.rng.uniform(0.5, 1), onset, site.timeline.end),
+            at=_time_at(rng.uniform(0.5, 1), onset, end),
             subject=container,
             source=service,
             level="warning",
-            message=f"slow write: fsync took {int(site.rng.uniform(400, 2500))} ms",
+            message=f"slow write: fsync took {int(rng.uniform(400, 2500))} ms",
         )
         for _ in range(3)
     ]

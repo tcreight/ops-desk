@@ -109,6 +109,16 @@ def test_the_packaged_incident_fires_on_a_symptom_that_was_there(lab: SimulatedL
     assert before.value <= threshold < fired.value
 
 
+def test_one_containers_change_leaves_its_neighbours_symptoms_alone(tmp_path: Path) -> None:
+    # Each container has its own random stream, so a render diff shows only
+    # what the Scenario changed.
+    fault = "faults: [{type: failing-disk, target: pve-3}]\n"
+    before = lab_from(tmp_path, fault).history
+    after = lab_from(tmp_path, fault + "containers: {remove: [database]}\n").history
+    assert after.metrics == {k: v for k, v in before.metrics.items() if k.subject != "database"}
+    assert after.logs == tuple(line for line in before.logs if line.subject != "database")
+
+
 # --- Healthy hosts and containers -------------------------------------------
 
 
@@ -161,6 +171,21 @@ def test_a_window_includes_both_of_its_ends(lab: SimulatedLab) -> None:
     start, end = LAB_CLOCK - timedelta(hours=1), LAB_CLOCK
     series = lab.get_metric_series("pve-1", "cpu_usage_percent", start, end)
     assert [point.at for point in series.points] == [start, start + SAMPLE_INTERVAL, end]
+
+
+def test_a_log_window_includes_both_of_its_ends(lab: SimulatedLab) -> None:
+    # smartd's last report sits exactly on the Lab clock, and it is the
+    # strongest evidence there is.
+    assert {line.source for line in lab.search_logs("pve-3", None, LAB_CLOCK, LAB_CLOCK).lines} == {
+        "smartd"
+    }
+
+
+def test_log_search_text_matches_the_level_too(lab: SimulatedLab) -> None:
+    # Otherwise a search for "warning" finds nothing, which reads as "no warnings".
+    found = lab.search_logs(text="warning").lines
+    assert found
+    assert all(line in found for line in lab.history.logs if line.level == "warning")
 
 
 def test_log_search_filters_combine_and_ignore_case(lab: SimulatedLab) -> None:

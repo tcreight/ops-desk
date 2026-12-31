@@ -34,6 +34,7 @@ from pydantic import (
 from ops_desk.lab.base_rack import ADDRESS_RANGE, BASE_RACK, fqdn_for
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES
 from ops_desk.lab.models import Container, Fault, Host, HostRole, Incident, Rack
+from ops_desk.lab.telemetry import Timeline
 
 # The packaged Scenarios ship inside the package, so an installed Desk (and its
 # Docker image) finds them without a separate copy step.
@@ -420,6 +421,13 @@ class _Builder:
     def _check_incidents(self) -> None:
         seen: set[str] = set()
         lab_clock = self._file.lab_clock
+        try:
+            history_start = Timeline.ending_at(lab_clock).start
+        except OverflowError:
+            self.problems.append(
+                f"lab_clock: {lab_clock.isoformat()} leaves no room for the history before it"
+            )
+            return
         for index, incident in enumerate(self._file.incidents):
             path = f"incidents[{index}]"
             if incident.id in seen:
@@ -429,6 +437,11 @@ class _Builder:
                 self.problems.append(
                     f"{path}.fired_at: {incident.fired_at.isoformat()} is after the Lab clock "
                     f"({lab_clock.isoformat()}); an Incident has already fired (ADR-0003)"
+                )
+            elif incident.fired_at < history_start:
+                self.problems.append(
+                    f"{path}.fired_at: {incident.fired_at.isoformat()} is before the history "
+                    f"begins ({history_start.isoformat()}), so no tool could look at that moment"
                 )
             subject = incident.subject
             if (

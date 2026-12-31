@@ -329,6 +329,24 @@ def test_an_incident_after_the_lab_clock_is_rejected(tmp_path: Path) -> None:
     assert "after the Lab clock" in message
 
 
+def test_an_incident_before_the_history_is_rejected(tmp_path: Path) -> None:
+    # The On-call agent couldn't look at the moment the alert fired.
+    message = error_for(
+        write(
+            tmp_path,
+            "incidents:\n  - {id: INC-1, summary: s, fired_at: 2026-11-30T02:59:59Z}\n",
+        )
+    )
+    assert "incidents[0].fired_at" in message
+    assert "before the history begins" in message
+
+
+def test_a_lab_clock_with_no_room_for_history_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "early.yaml"
+    path.write_text("name: early\nseed: 1\nlab_clock: 0001-01-01T00:00:00Z\n")
+    assert "lab_clock: " in error_for(path)
+
+
 def test_an_incident_on_something_not_in_the_lab_is_rejected(tmp_path: Path) -> None:
     message = error_for(
         write(

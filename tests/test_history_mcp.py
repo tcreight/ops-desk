@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncIterator
 from importlib.resources.abc import Traversable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -157,7 +158,16 @@ def _leaks(text: str, lab: SimulatedLab) -> list[str]:
     # "base" gives nothing away, and it is in every fqdn (pve-1.base.example).
     if lab.scenario.name != "base":
         secrets.append(lab.scenario.name)
-    return [secret for secret in secrets if _words(secret) in _words(text)]
+    found = [secret for secret in secrets if _words(secret) in _words(text)]
+    # Run together too, as in the class name FailingDisk. Not for "fault",
+    # which is inside "default".
+    squashed = _words(text).replace(" ", "")
+    found += [
+        secret
+        for secret in secrets[2:]
+        if secret not in found and _words(secret).replace(" ", "") in squashed
+    ]
+    return found
 
 
 SCENARIO_FILES = sorted(
@@ -205,7 +215,22 @@ def test_lab_errors_do_not_name_the_scenario(read: str) -> None:
     assert _leaks(str(raised.value), lab) == []
 
 
+def test_the_missing_incident_error_does_not_name_the_scenario(tmp_path: Path) -> None:
+    # The packaged Scenarios with a Fault all have an Incident, so the sweep
+    # above never sees this error from one.
+    path = tmp_path / "lab.yaml"
+    path.write_text(
+        "name: failing-disk\nseed: 5\nlab_clock: 2026-12-01T03:00:00Z\n"
+        "faults: [{type: failing-disk, target: pve-3}]\n"
+    )
+    lab = SimulatedLab(load_scenario(path))
+    with pytest.raises(LookupError) as raised:
+        lab.get_incident()
+    assert _leaks(str(raised.value), lab) == []
+
+
 def test_the_leak_check_can_fail() -> None:
     lab = SimulatedLab(load_scenario(SCENARIOS / "failing-disk.yaml"))
     assert _leaks("the Failing Disk on pve-3", lab) == ["failing-disk", "failing-disk"]
+    assert _leaks("raised by FailingDisk", lab) == ["failing-disk", "failing-disk"]
     assert _leaks('{"default": null}', lab) == []
