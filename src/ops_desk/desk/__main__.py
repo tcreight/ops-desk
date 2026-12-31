@@ -1,18 +1,32 @@
-"""Run the Desk locally: `uv run desk` (or `python -m ops_desk.desk`)."""
+"""Run the Desk: `uv run desk` (or `python -m ops_desk.desk`).
+
+The container image runs the same command. It is configured with the `DESK_`
+environment variables, which stand in for the flags of the same name.
+"""
 
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from importlib.resources.abc import Traversable
 from pathlib import Path
 
 import uvicorn
 
 from ops_desk.desk.app import create_app
-from ops_desk.lab.scenario import BASE_SCENARIO, ScenarioError, load_scenario
+from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, ScenarioError, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
+
+# How long open requests get to finish after SIGTERM. Must stay below
+# kill_timeout in fly.toml, or Fly kills the Desk before it has shut down.
+SHUTDOWN_TIMEOUT_SECONDS = 5
+
+# A hostname or bracketed IPv6 address, with an optional port or `:*` for any.
+_ALLOWED_HOST = re.compile(r"([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:([0-9]+|\*))?")
 
 
 @dataclass(frozen=True)
@@ -20,7 +34,38 @@ class DeskArgs:
     host: str
     port: int
     # None means the packaged base Scenario.
-    scenario: Path | None
+    scenario: Path | Traversable | None
+    # Public hostnames the Desk is reached by, besides localhost.
+    allowed_hosts: tuple[str, ...]
+
+
+def _scenario(value: str) -> Path | Traversable:
+    """A Scenario file, or a packaged Scenario by its bare name."""
+    path = Path(value)
+    if "/" in value or path.name != value or path.suffix:
+        return path
+    packaged = {
+        entry.name.removesuffix(".yaml"): entry
+        for entry in SCENARIOS.iterdir()
+        if entry.name.endswith(".yaml")
+    }
+    if value not in packaged:
+        raise argparse.ArgumentTypeError(
+            f"no packaged Scenario named {value!r}; there are: {', '.join(sorted(packaged))}"
+            " (for a file, give its .yaml name or a path)"
+        )
+    return packaged[value]
+
+
+def _allowed_hosts(value: str) -> tuple[str, ...]:
+    """Comma-separated hostnames. Refuses one that could never match a Host header."""
+    hosts = tuple(host.strip() for host in value.split(",") if host.strip())
+    for host in hosts:
+        if not _ALLOWED_HOST.fullmatch(host):
+            raise argparse.ArgumentTypeError(
+                f"{host!r} is not a hostname, such as desk.example or desk.example:8000"
+            )
+    return hosts
 
 
 def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
@@ -35,14 +80,30 @@ def parse_args(argv: Sequence[str] | None = None) -> DeskArgs:
     )
     parser.add_argument(
         "--scenario",
-        type=Path,
-        default=None,
-        help="Scenario file to serve (default: the packaged base Scenario)",
+        type=_scenario,
+        # argparse passes a default that is a string through `type` too. An
+        # empty variable counts as unset.
+        default=os.environ.get("DESK_SCENARIO") or None,
+        help="packaged Scenario name, or a Scenario file, to serve"
+        " (default: $DESK_SCENARIO, else the packaged base Scenario)",
+    )
+    parser.add_argument(
+        "--allowed-hosts",
+        type=_allowed_hosts,
+        default=os.environ.get("DESK_ALLOWED_HOSTS", ""),
+        help="comma-separated public hostnames clients reach the Desk by, besides"
+        " localhost (default: $DESK_ALLOWED_HOSTS)",
     )
     namespace = parser.parse_args(argv)
     # argparse hands back untyped attributes; copy them into a typed record.
-    scenario: Path | None = namespace.scenario
-    return DeskArgs(host=str(namespace.host), port=int(namespace.port), scenario=scenario)
+    scenario: Path | Traversable | None = namespace.scenario
+    allowed_hosts: tuple[str, ...] = namespace.allowed_hosts
+    return DeskArgs(
+        host=str(namespace.host),
+        port=int(namespace.port),
+        scenario=scenario,
+        allowed_hosts=allowed_hosts,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -56,8 +117,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise SystemExit(2) from error
     # The Simulated lab is the only backend (ADR-0001). The Desk serves the
     # Scenario it was started with, and only that one.
-    app = create_app(SimulatedLab(scenario))
-    uvicorn.run(app, host=args.host, port=args.port)
+    app = create_app(SimulatedLab(scenario), allowed_hosts=args.allowed_hosts)
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        timeout_graceful_shutdown=SHUTDOWN_TIMEOUT_SECONDS,
+    )
 
 
 if __name__ == "__main__":

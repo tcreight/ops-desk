@@ -1,0 +1,9 @@
+# An allowlist: nothing reaches the build unless it is named here, so a stray
+# .env or local file can't end up in the image.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src
+**/__pycache__
