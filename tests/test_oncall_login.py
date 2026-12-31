@@ -21,6 +21,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from ops_desk import logs
 from ops_desk.desk.access_tokens import AnswerRefusals, AuthKitTokenVerifier, RefusedError
 from ops_desk.lab.scenario import SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
@@ -28,7 +29,7 @@ from ops_desk.oncall import cli
 from ops_desk.oncall.desk_login import TOKEN_VARIABLE, desk_login, login_directory
 from ops_desk.oncall.model import ModelTurn, ToolReply
 from tests.fake_issuer import FakeIssuer
-from tests.helpers import running_desk_with_auth
+from tests.helpers import leaked_parts, running_desk_with_auth
 from tests.scripted_model import SAMPLE_SCRIPT, ScriptedModel
 from tests.serving import free_port, serving
 from tests.test_oncall_claude import FAKE_KEY
@@ -446,6 +447,29 @@ def assert_record_was_kept(captured: str, reason: str) -> None:
     # get_incident, the first turn's three calls and the one that failed.
     assert "Tool calls:    5" in captured
     assert "Cost:          $0.0292" in captured
+
+
+async def test_logging_in_and_renewing_put_no_code_or_token_in_the_logs(
+    desk: tuple[str, FakeIssuer],
+    browser: Browser,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Without the safety net, which knows what an access token looks like.
+    monkeypatch.setattr(logs, "_mask", lambda line: line)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    url, issuer = desk
+    issuer.token_seconds = 1
+    model = BeforeSecondTurn(SAMPLE_SCRIPT)
+    model.happens = lambda: time.sleep(1.1)
+    use_script(monkeypatch, model)
+    assert await oncall("--desk", url, "--log-level", "debug") == 0
+    error = capsys.readouterr().err
+    # The SDK's own lines about the login are there.
+    assert '"logger": "mcp.client.oauth"' in error
+    # The code, and two of each kind of token.
+    assert len(issuer.secrets) == 5
+    for secret in issuer.secrets:
+        assert leaked_parts(error, secret) == []
 
 
 async def test_a_login_that_cannot_be_renewed_keeps_the_record(

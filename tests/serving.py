@@ -21,7 +21,7 @@ def free_port() -> int:
 
 @asynccontextmanager
 async def serving(app: ASGIApp, port: int) -> AsyncGenerator[None]:
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None)
     server = uvicorn.Server(config)
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(server.serve)

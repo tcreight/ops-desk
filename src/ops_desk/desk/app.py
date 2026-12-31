@@ -7,10 +7,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.routing import Route
 
 from ops_desk.desk.access_tokens import AnswerRefusals
 from ops_desk.desk.auth import AuthSettings
 from ops_desk.desk.mcp_server import build_mcp_server
+from ops_desk.desk.request_log import LogRequests
 from ops_desk.lab.backend import LabBackend
 
 MCP_PATH = "/mcp"
@@ -86,4 +88,9 @@ def create_app(
     # than copying its routes) also keeps its auth middleware and the OAuth
     # metadata route it adds under /.well-known.
     app.mount("/", mcp_app)
+
+    routes = (route for route in (*app.routes, *mcp_app.routes) if isinstance(route, Route))
+    app.add_middleware(
+        LogRequests, known_paths={route.path for route in routes}, quiet_path=HEALTH_PATH
+    )
     return app

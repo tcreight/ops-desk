@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from ops_desk.oncall.config import AgentConfig
 from ops_desk.oncall.desk_client import DeskTools, ToolOutcome
 from ops_desk.oncall.errors import CannotInvestigateError, InvestigationStoppedError
+from ops_desk.oncall.investigation_log import CallOutcome, log_finished, log_tool_call
 from ops_desk.oncall.model import Model, ModelTurn, ToolReply, ToolRequest
 from ops_desk.oncall.prices import cost_usd
 from ops_desk.oncall.prompt import LIMIT_REACHED_NOTE, NOT_RUN, SYSTEM_PROMPT, opening_message
@@ -57,7 +58,7 @@ async def investigate(
         failure = "interrupted before it finished"
         if (task := asyncio.current_task()) is not None:
             task.uncancel()
-    return Investigation(
+    investigation = Investigation(
         incident=incident,
         model=model.name,
         max_tool_calls=config.max_tool_calls,
@@ -71,6 +72,8 @@ async def investigate(
             wall_seconds=clock() - started,
         ),
     )
+    log_finished(investigation)
+    return investigation
 
 
 class _Progress:
@@ -151,21 +154,24 @@ class _Progress:
         started = self._clock()
         # Stands unless the call finishes, so an interrupted one is recorded too.
         outcome = ToolOutcome("interrupted", is_error=True)
+        ended: CallOutcome = "interrupted"
         try:
             outcome = await self._desk.call(name, arguments)
+            ended = "tool_error" if outcome.is_error else "ok"
         except InvestigationStoppedError as error:
             outcome = ToolOutcome(str(error), is_error=True)
+            ended = "stopped"
             raise
         finally:
-            self.tool_calls.append(
-                ToolCall(
-                    name=name,
-                    arguments=arguments,
-                    result=outcome.text,
-                    is_error=outcome.is_error,
-                    seconds=self._clock() - started,
-                )
+            call = ToolCall(
+                name=name,
+                arguments=arguments,
+                result=outcome.text,
+                is_error=outcome.is_error,
+                seconds=self._clock() - started,
             )
+            self.tool_calls.append(call)
+            log_tool_call(call, ended, self._desk.tools)
         return outcome
 
 

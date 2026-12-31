@@ -48,6 +48,8 @@ def build_mcp_server(lab: LabBackend, auth: AuthSettings | None, mcp_path: str) 
         token_verifier=AuthKitTokenVerifier(auth, resource, SigningKeys(auth.jwks_url))
         if auth
         else None,
+        # Leaves logging alone, instead of adding a plain-text handler.
+        log_level=None,
     )
 
     @server.tool(annotations=READ_ONLY)

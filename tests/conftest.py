@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+import sys
+import threading
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -33,7 +37,25 @@ def no_real_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def logging_as_it_was() -> Iterator[None]:
+    """Undo `logs.configure`, which every run of a command calls."""
+    root = logging.getLogger()
+    level, handlers = root.level, list(root.handlers)
+    hooks = (sys.excepthook, threading.excepthook, sys.unraisablehook, warnings.showwarning)
+    yield
+    root.setLevel(level)
+    # pytest changes its own handlers between a test and its teardown.
+    root.handlers[:] = [
+        handler
+        for handler in root.handlers
+        if handler in handlers or not type(handler).__module__.startswith("ops_desk")
+    ]
+    sys.excepthook, threading.excepthook, sys.unraisablehook, warnings.showwarning = hooks
+
+
+@pytest.fixture(autouse=True)
 def no_real_logins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the On-call agent away from the developer's own Desk logins."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.delenv("ONCALL_DESK_TOKEN", raising=False)
+    monkeypatch.delenv("ONCALL_LOG_LEVEL", raising=False)

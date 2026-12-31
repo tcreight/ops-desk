@@ -65,6 +65,7 @@ The container is configured with environment variables, which stand in for the f
 | `DESK_PUBLIC_URL` | `--public-url` | the Desk's own address as clients see it, without `/mcp`; tokens must be issued for it |
 | `DESK_ALLOWED_USERS` | `--allowed-users` | comma-separated WorkOS user ids that may use the Desk |
 | `DESK_AUTH` | `--auth` | `off` serves without auth; `required` insists on it |
+| `DESK_LOG_LEVEL` | `--log-level` | `debug`, `info` (the default), `warning` or `error`; see [Logs](#logs) |
 
 A request to `/mcp` under any other hostname gets `421 Invalid Host header`. That is the MCP SDK's protection against DNS rebinding, so to reach a Desk by another name, list that name rather than looking for an off switch. An entry matches exactly: add the port if the URL has one (`rack.example:8000`), or `:*` for any port.
 
@@ -74,7 +75,7 @@ A request to `/mcp` under any other hostname gets `421 Invalid Host header`. Tha
 
 The Desk is an OAuth resource server (ADR-0005). It checks access tokens from WorkOS AuthKit, and stores no tokens or credentials. Auth is on once `DESK_AUTH_ISSUER`, `DESK_PUBLIC_URL` and `DESK_ALLOWED_USERS` are all set. With only some of them set, the Desk doesn't start.
 
-`uv run desk` listens on this machine only, so it needs no auth. If other machines could reach the Desk, because of `--host` or `--allowed-hosts`, it doesn't start without auth unless `DESK_AUTH=off`. `uv run desk --check` checks the settings and stops.
+`uv run desk` listens on this machine only, so it needs no auth. If other machines could reach the Desk, because of `--host` or `--allowed-hosts`, it doesn't start without auth unless `DESK_AUTH=off`. `uv run desk --check` checks the settings, says in plain text what auth would be, and stops.
 
 | The request to `/mcp` has | Answer |
 |---|---|
@@ -107,6 +108,7 @@ uv run oncall --incident INC-1
 | `--incident` | the Desk's only Incident | which Incident to investigate; needed when there is more than one |
 | `--new-login` | off | forget the login kept for this Desk, and log in again |
 | `--model` | `claude-sonnet-5-5` | the Claude model |
+| `--log-level` | `$ONCALL_LOG_LEVEL`, else `warning` | which [log lines](#logs) to write to stderr |
 | `--max-tool-calls` | `30` | the most tool calls the agent may make, at least 2; reading the Incident is the first |
 
 When the agent has used all its tool calls, it gets one last turn to write a Finding from what it has, and the output says so. Cost is worked out from the list prices in `src/ops_desk/oncall/prices.py`. For a model that isn't listed there, it is reported as unknown. It covers the model turns that finished, so a call that failed or was interrupted part way isn't in it.
@@ -167,6 +169,22 @@ Output tokens: 1,170
 Cost:          $0.0428
 Wall time:     3.2 s
 ```
+
+## Logs
+
+Both commands write their logs to stderr, one JSON object per line:
+
+```json
+{"time": "2026-12-31T06:44:15.276+00:00", "level": "info", "process": "desk", "scenario": "failing-disk", "logger": "ops_desk.desk.tool_log", "event": "tool call", "tool": "get_host", "outcome": "caller_error", "seconds": 0.0007, "error_type": "NotModeledError"}
+```
+
+- **The Desk** logs each request and each tool call. A tool call's `outcome` is `ok`, `caller_error` (the caller asked for something that isn't there), `crash` or `cancelled`. A refused request (401, 403, 421 or 503) has a `reason`. Health checks that pass aren't logged. Every line names the Scenario, so don't show the Desk's logs to whoever is being tested on it.
+- **The On-call agent** prints the Finding to stdout, and nothing else ever goes there. It logs only warnings by default. To see each tool call, run `uv run oncall --log-level info 2>oncall.jsonl`. Its outcomes are `ok`, `tool_error`, `stopped` (the Desk went away or refused) and `interrupted`. When the agent can't start, it says so on stderr in plain text, and so does the browser login.
+- **`trace_id`** is on a line once something sets it. Nothing does yet (#13).
+
+No log line holds a token, an API key, a tool's arguments or its result. Lines are built only from parts that can't hold one (`src/ops_desk/logs.py`): our own lines have a fixed list of fields, library lines have the library's fixed text without the values, and exceptions have their type and place without their text. So a `%s` in an `event` is what it should look like, and `where` says which line of code to read. At `debug`, the libraries' routine lines show too, but never their debug lines, whatever `ANTHROPIC_LOG` says.
+
+To log a new field, add its name to `FIELDS` in that file. For an exception's text while developing, use a debugger or a test.
 
 ## Deploy to Fly.io
 
