@@ -1,0 +1,10 @@
+# An hourly copy job on nas-1 keeps every copy it makes, until the volume is
+# full. The Incident alerts on the usage alone, before the volume is full. What
+# fills it is in the systemd lines, which match the steps in the usage.
+name: filling-nas-volume
+seed: 13
+lab_clock: 2026-12-01T03:00:00Z
+faults:
+  - {type: filling-nas-volume, target: nas-1}
+incidents:
+  - {id: INC-1, summary: nas-1 volume usage above 90 percent, fired_at: 2026-11-30T22:30:00Z, subject: nas-1}

@@ -186,11 +186,17 @@ def _healthy_metrics(
         for metric, spec in metrics.items():
             rng = _rng(seed, "metric", subject, metric)
             level = rng.uniform(spec.low, spec.high)
+            # Drawn only where it is used, so metrics without it keep their values.
+            growth = rng.uniform(0, spec.growth) if spec.growth else 0.0
+            last = len(timeline.samples) - 1
             yield (
                 SeriesKey(subject, metric),
                 tuple(
-                    round(level + rng.uniform(-spec.jitter, spec.jitter), spec.decimals)
-                    for _ in timeline.samples
+                    round(
+                        level + growth * index / last + rng.uniform(-spec.jitter, spec.jitter),
+                        spec.decimals,
+                    )
+                    for index in range(last + 1)
                 ),
             )
 

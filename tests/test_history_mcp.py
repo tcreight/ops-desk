@@ -301,4 +301,8 @@ def test_the_leak_check_can_fail() -> None:
     assert _leaks("the Failing Disk on pve-3", lab) == ["failing-disk", "failing-disk"]
     assert _leaks("raised by FailingDisk", lab) == ["failing-disk", "failing-disk"]
     assert _leaks("kernel: GPU throttled", lab) == ["throttled"]
+    assert _leaks("an OOM looping container", lab) == ["oom-looping-container"]
+    assert _leaks("raised by OomLoopingContainer", lab) == ["oom-looping-container"]
+    assert _leaks("the filling_nas_volume job", lab) == ["filling-nas-volume"]
+    assert _leaks("FillingNasVolume", lab) == ["filling-nas-volume"]
     assert _leaks('{"default": null, "throttle_temperature_c": 90}', lab) == []

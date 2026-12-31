@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from importlib.resources.abc import Traversable
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,8 @@ from ops_desk.lab.errors import InvalidWindowError, NotModeledError
 from ops_desk.lab.fault_types import KNOWN_FAULT_TYPES, FaultSite, FaultType, Symptoms
 from ops_desk.lab.fault_types.decline import Decline
 from ops_desk.lab.fault_types.failing_disk import FailingDisk
+from ops_desk.lab.fault_types.filling_nas_volume import FillingNasVolume
+from ops_desk.lab.fault_types.oom_looping_container import OomLoopingContainer
 from ops_desk.lab.fault_types.throttled_gpu import ThrottledGpu
 from ops_desk.lab.models import Fault, Rack
 from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, ScenarioError, load_scenario
@@ -237,6 +240,310 @@ def test_a_throttled_gpu_needs_a_host_with_a_gpu(tmp_path: Path, target: str, pr
         lab_from(tmp_path, f"faults: [{{type: throttled-gpu, target: {target}}}]\n")
 
 
+# --- The OOM-looping-container Fault type ------------------------------------
+
+LOOPING = "faults: [{type: oom-looping-container, target: auth}]\n"
+KILL = re.compile(
+    r"Memory cgroup out of memory: Killed process (\d+) \((\S+)\), anon-rss (\d+) kB; "
+    r"container (\S+) is limited to (\d+) kB"
+)
+NEW_HOST = (
+    "hosts:\n  add:\n    - {{name: {name}, role: {role}, address: 198.51.100.40, "
+    "cpu_cores: 4, memory_gib: {memory}}}\n"
+)
+
+
+def test_oom_looping_container_is_a_registered_fault_type() -> None:
+    fault_type: FaultType = OomLoopingContainer()
+    assert isinstance(KNOWN_FAULT_TYPES[fault_type.name], OomLoopingContainer)
+
+
+@pytest.mark.parametrize("seed", range(50))
+def test_a_looping_containers_memory_restarts_and_kills_agree(tmp_path: Path, seed: int) -> None:
+    lab = lab_from(tmp_path, LOOPING, seed=seed)
+    well = lab_from(tmp_path, "", seed=seed)
+    samples = lab.history.timeline.samples
+    memory = values(lab, "auth", "memory_usage_percent")
+    restarts = values(lab, "auth", "restart_count")
+    kills = lab.search_logs("pve-1", "out of memory").lines
+    # Healthy for the first 12 hours, whatever the seed.
+    assert memory[:24] == values(well, "auth", "memory_usage_percent")[:24]
+    assert len(set(restarts[:24])) == 1
+    assert 4 <= len(kills) <= 12
+    assert all(0 <= value <= 100 for value in memory)
+    # Each restart is one kill, at every sample.
+    for at, count in zip(samples, restarts, strict=True):
+        assert count - restarts[0] == sum(kill.at <= at for kill in kills)
+    # Memory climbs until a kill, and falls only across one. The first climb takes
+    # at least 110 minutes, so three samples back is still inside it.
+    first_climb = next(i for i, at in enumerate(samples) if at > kills[0].at) - 3
+    for index in range(first_climb + 1, len(samples)):
+        killed = restarts[index] > restarts[index - 1]
+        if not killed:
+            assert memory[index] > memory[index - 1], index
+    # High just before a kill, whenever a sample falls there.
+    for at, used in zip(samples, memory, strict=True):
+        if any(timedelta(0) < kill.at - at <= timedelta(minutes=5) for kill in kills):
+            assert used > 85
+    # The climbs get shorter, but never too short for the samples to show.
+    gaps = [b.at - a.at for a, b in pairwise(kills)]
+    assert gaps == sorted(gaps, reverse=True)
+    assert min(gaps) > timedelta(minutes=50)
+    # Its load is the same as ever, so more work isn't the reason.
+    assert values(lab, "auth", "cpu_usage_percent") == values(well, "auth", "cpu_usage_percent")
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_every_kill_is_logged_the_same_way_everywhere(tmp_path: Path, seed: int) -> None:
+    lab = lab_from(tmp_path, LOOPING, seed=seed)
+    kills = lab.search_logs("pve-1", "out of memory").lines
+    pids: list[int] = []
+    for kill in kills:
+        match = KILL.fullmatch(kill.message)
+        assert match is not None
+        pid, service, resident, container, limit = match.groups()
+        pids.append(int(pid))
+        assert (service, container) == ("authentik", "auth")
+        assert int(resident) <= int(limit)
+        assert lab.search_logs("pve-1", "result 'oom-kill'", kill.at, kill.at).lines
+        assert lab.search_logs("auth", "unclean stop", kill.at, kill.at).lines
+        # systemd's counter is the restart count at the next sample.
+        (restart,) = lab.search_logs("pve-1", "restart counter", kill.at, kill.at).lines
+        after = [
+            count
+            for at, count in zip(
+                lab.history.timeline.samples, values(lab, "auth", "restart_count"), strict=True
+            )
+            if at >= kill.at
+        ]
+        assert restart.message.endswith(f"restart counter is at {int(after[0])}.")
+    assert pids == sorted(pids)
+    assert len({kill.message.rsplit("limited to", 1)[1] for kill in kills}) == 1
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_hosts_memory_moves_with_the_container_and_is_not_short(
+    tmp_path: Path, seed: int
+) -> None:
+    lab, well = lab_from(tmp_path, LOOPING, seed=seed), lab_from(tmp_path, "", seed=seed)
+    match = KILL.fullmatch(lab.search_logs("pve-1", "out of memory").lines[0].message)
+    assert match is not None
+    share = int(match[5]) / (128 * 1024 * 1024)
+    for now, healthy, container, container_healthy in zip(
+        values(lab, "pve-1", "memory_usage_percent"),
+        values(well, "pve-1", "memory_usage_percent"),
+        values(lab, "auth", "memory_usage_percent"),
+        values(well, "auth", "memory_usage_percent"),
+        strict=True,
+    ):
+        assert now - healthy == pytest.approx((container - container_healthy) * share, abs=0.06)
+        assert now < 75
+
+
+def test_a_looping_container_changes_only_its_own_symptoms(tmp_path: Path) -> None:
+    sick, well = lab_from(tmp_path, LOOPING), lab_from(tmp_path, "")
+    before, after = well.history.metrics, sick.history.metrics
+    assert {key for key in after if after[key] != before[key]} == {
+        ("auth", "memory_usage_percent"),
+        ("auth", "restart_count"),
+        ("pve-1", "memory_usage_percent"),
+    }
+    assert set(well.history.logs) < set(sick.history.logs)
+    added = set(sick.history.logs) - set(well.history.logs)
+    assert {line.subject for line in added} == {"auth", "pve-1"}
+
+
+def test_the_packaged_restart_incident_fires_on_a_symptom_that_was_there() -> None:
+    lab = SimulatedLab(load_scenario(SCENARIOS / "oom-looping-container.yaml"))
+    incident = lab.get_incident()
+    match = re.fullmatch(r"auth container restarted (\d+) times in (\d+) hours", incident.summary)
+    assert match is not None
+    count, window = int(match[1]), timedelta(hours=int(match[2]))
+
+    def restarted(at: datetime) -> float:
+        points = lab.get_metric_series("auth", "restart_count", at - window, at).points
+        return points[-1].value - points[0].value
+
+    assert restarted(incident.fired_at) == count
+    # The first sample that shows it.
+    earlier = lab.history.timeline.start + window
+    while earlier < incident.fired_at:
+        assert restarted(earlier) < count
+        earlier += SAMPLE_INTERVAL
+
+
+@pytest.mark.parametrize(
+    ("changes", "target", "host"),
+    [
+        ("containers: {change: {auth: {host: nas-1}}}\n", "auth", "nas-1"),
+        ("containers: {add: [{name: wiki, host: pve-2, service: wikijs}]}\n", "wiki", "pve-2"),
+        (
+            # The smallest host there can be: the container's limit must still fit in it.
+            NEW_HOST.format(name="tiny", role="proxmox-node", memory=1)
+            + "containers: {add: [{name: wiki, host: tiny, service: wikijs}]}\n",
+            "wiki",
+            "tiny",
+        ),
+    ],
+    ids=["a moved container", "an added container", "an added host"],
+)
+def test_a_looping_container_is_killed_on_the_host_it_runs_on(
+    tmp_path: Path, changes: str, target: str, host: str
+) -> None:
+    lab = lab_from(
+        tmp_path, f"{changes}faults: [{{type: oom-looping-container, target: {target}}}]\n"
+    )
+    kills = lab.search_logs(text="out of memory").lines
+    assert {line.subject for line in kills} == {host}
+    assert all(f"container {target} " in line.message for line in kills)
+    assert max(values(lab, host, "memory_usage_percent")) < 80
+
+
+@pytest.mark.parametrize(
+    ("changes", "target", "problem"),
+    [
+        ("", "pve-1", "'pve-1' is a host; an oom-looping-container Fault needs a container"),
+        ("", "wiki", "no container named 'wiki'"),
+        ("containers: {remove: [auth]}\n", "auth", "no container named 'auth'"),
+    ],
+)
+def test_a_looping_container_needs_a_container(
+    tmp_path: Path, changes: str, target: str, problem: str
+) -> None:
+    with pytest.raises(ScenarioError, match=rf"faults\[0\]\.target: {problem}"):
+        lab_from(
+            tmp_path, f"{changes}faults: [{{type: oom-looping-container, target: {target}}}]\n"
+        )
+
+
+# --- The filling-NAS-volume Fault type ---------------------------------------
+
+FILLING = "faults: [{type: filling-nas-volume, target: nas-1}]\n"
+
+
+def written_gib(line: LogLine) -> float:
+    match = re.search(r", ([\d.]+)G written to disk\.$", line.message)
+    assert match is not None, line
+    return float(match[1])
+
+
+def test_filling_nas_volume_is_a_registered_fault_type() -> None:
+    fault_type: FaultType = FillingNasVolume()
+    assert isinstance(KNOWN_FAULT_TYPES[fault_type.name], FillingNasVolume)
+
+
+@pytest.mark.parametrize("seed", range(50))
+def test_a_filling_volumes_usage_writes_and_log_agree(tmp_path: Path, seed: int) -> None:
+    lab, well = lab_from(tmp_path, FILLING, seed=seed), lab_from(tmp_path, "", seed=seed)
+    samples = lab.history.timeline.samples
+    usage = values(lab, "nas-1", "volume_usage_percent")
+    # Healthy for the first 12 hours, then up to full, and never down.
+    assert usage[:24] == values(well, "nas-1", "volume_usage_percent")[:24]
+    assert usage == sorted(usage)
+    assert usage[-1] == 100
+    # It fills over hours, so there is time to see it coming.
+    assert sum(80 < value < 100 for value in usage) >= 3
+
+    # "No space left" appears when the volume is full, and only then.
+    errors = lab.search_logs("nas-1", "no space left on device").lines
+    assert errors
+    for at, value in zip(samples, usage, strict=True):
+        if at >= errors[0].at:
+            assert value == 100
+        elif errors[0].at - at > timedelta(minutes=5):
+            assert value < 100
+
+    # What the job says it wrote, what the disk wrote and what the volume gained
+    # are the same amount.
+    logged = sum(
+        written_gib(line) for line in lab.search_logs("nas-1", "full-copy.service: C").lines
+    )
+    extra = [
+        now - healthy
+        for now, healthy in zip(
+            values(lab, "nas-1", "disk_write_mib_per_s"),
+            values(well, "nas-1", "disk_write_mib_per_s"),
+            strict=True,
+        )
+    ]
+    assert sum(extra) * SAMPLE_INTERVAL.total_seconds() / 1024 == pytest.approx(logged, rel=0.01)
+    volume_gib = logged / (usage[-1] - usage[23]) * 100
+    assert min(abs(volume_gib - size) / size for size in (3072, 4096)) < 0.02
+    # A speed a few hard disks can reach, even while a copy runs.
+    assert 10 < max(extra) < 170
+
+    # Once it is full nothing more is written.
+    full = next(i for i, at in enumerate(samples) if at >= errors[0].at)
+    assert set(extra[full + 1 :]) <= {0}
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_each_run_of_the_copy_job_ends_before_the_next(tmp_path: Path, seed: int) -> None:
+    lab = lab_from(tmp_path, FILLING, seed=seed)
+    starts = [line.at for line in lab.search_logs("nas-1", "Starting full-copy").lines]
+    assert {b - a for a, b in pairwise(starts)} == {timedelta(hours=1)}
+    (timer,) = lab.search_logs("nas-1", "Started full-copy.timer").lines
+    assert timer.at == starts[0]
+    finished = lab.search_logs("nas-1", "full-copy.service: Consumed").lines
+    for start, line in zip(starts, finished, strict=False):
+        assert start < line.at < start + timedelta(hours=1)
+    # Every whole copy has the same size; the last is cut short.
+    *whole, last = [written_gib(line) for line in finished]
+    assert len(set(whole)) == 1
+    assert last < whole[0]
+
+
+def test_a_filling_volume_changes_only_its_own_symptoms(tmp_path: Path) -> None:
+    sick, well = lab_from(tmp_path, FILLING), lab_from(tmp_path, "")
+    before, after = well.history.metrics, sick.history.metrics
+    # Latency and sectors stay healthy, or this would look like a failing disk.
+    assert {key for key in after if after[key] != before[key]} == {
+        ("nas-1", "volume_usage_percent"),
+        ("nas-1", "disk_write_mib_per_s"),
+    }
+    assert set(well.history.logs) < set(sick.history.logs)
+    added = set(sick.history.logs) - set(well.history.logs)
+    assert {line.subject for line in added} == {"nas-1"}
+    assert not [line for line in added if "I/O error" in line.message]
+
+
+def test_the_packaged_volume_incident_fires_on_a_symptom_that_was_there() -> None:
+    lab = SimulatedLab(load_scenario(SCENARIOS / "filling-nas-volume.yaml"))
+    incident = lab.get_incident()
+    match = re.fullmatch(r"nas-1 volume usage above (\d+) percent", incident.summary)
+    assert match is not None
+    before, fired = lab.get_metric_series(
+        "nas-1",
+        "volume_usage_percent",
+        incident.fired_at - SAMPLE_INTERVAL,
+        incident.fired_at,
+    ).points
+    assert before.value <= float(match[1]) < fired.value
+
+
+def test_an_added_nas_can_fill_up(tmp_path: Path) -> None:
+    added = NEW_HOST.format(name="nas-2", role="nas", memory=8)
+    lab = lab_from(tmp_path, f"{added}faults: [{{type: filling-nas-volume, target: nas-2}}]\n")
+    assert values(lab, "nas-2", "volume_usage_percent")[-1] == 100
+    assert values(lab, "nas-1", "volume_usage_percent")[-1] < 80
+
+
+@pytest.mark.parametrize(
+    ("changes", "target", "problem"),
+    [
+        ("", "pve-1", "host 'pve-1' is a proxmox-node; a filling-nas-volume Fault needs"),
+        ("", "backups", "no host named 'backups'"),
+        ("hosts: {remove: [nas-1]}\n", "nas-1", "no host named 'nas-1'"),
+        ("hosts: {change: {nas-1: {role: gpu-box}}}\n", "nas-1", "host 'nas-1' is a gpu-box"),
+    ],
+)
+def test_a_filling_volume_needs_a_nas(
+    tmp_path: Path, changes: str, target: str, problem: str
+) -> None:
+    with pytest.raises(ScenarioError, match=rf"faults\[0\]\.target: {problem}"):
+        lab_from(tmp_path, f"{changes}faults: [{{type: filling-nas-volume, target: {target}}}]\n")
+
+
 def test_two_fault_types_share_a_scenario(tmp_path: Path) -> None:
     both = lab_from(
         tmp_path,
@@ -387,11 +694,10 @@ HARMLESS_IN_A_CONTAINER = (
     r"error: refused a client with an expired token; it came back with a new one and was accepted",
     r"error: a port check closed its connection before sending a request",
 )
-# What the Fault types leave behind, including the planned OOM-looping
-# container and filling NAS volume.
+# What the Fault types leave behind.
 SYMPTOM_WORDS = re.compile(
     r"disk|sector|i/o|read|writ|fsync|slow|latency|gpu|clock|temperature|throttl|hot|"
-    r"memory|oom|kill|exit|crash|restart|start|loop|volume|space|full|quota|capacity|storage",
+    r"memory|oom|kill|exit|crash|restart|start|loop|volume|space|full|quota|capacity|storage|copy|copies",
     re.IGNORECASE,
 )
 
@@ -423,15 +729,35 @@ def healthy_labs() -> list[SimulatedLab]:
 
 
 def test_a_healthy_lab_logs_routine_and_harmless_lines(healthy_labs: list[SimulatedLab]) -> None:
+    unusual_on_a_host = unusual_in_a_container = False
     for lab in healthy_labs:
         assert_only_harmless_lines(lab)
         hosts = {host.name for host in lab.rack.hosts}
         names = hosts | {container.name for container in lab.rack.containers}
         assert {line.subject for line in lab.history.logs if line.level == "info"} == names
-        # Hosts and containers alike.
         noisy = {line.subject for line in unusual_lines(lab)}
-        assert noisy & hosts
-        assert noisy - hosts
+        unusual_on_a_host |= bool(noisy & hosts)
+        unusual_in_a_container |= bool(noisy - hosts)
+    # Hosts and containers alike, though one Lab may happen to lack either.
+    assert unusual_on_a_host
+    assert unusual_in_a_container
+
+
+def test_a_healthy_hosts_job_writes_next_to_nothing(healthy_labs: list[SimulatedLab]) -> None:
+    # Jobs on a timer are routine, so what gives a harmful one away is the amount.
+    for lab in healthy_labs[:100]:
+        for host in lab.rack.hosts:
+            lines = lab.search_logs(host.name, "written to disk").lines
+            assert all(re.search(r", \d\.\dM written to disk\.$", line.message) for line in lines)
+
+
+def test_a_healthy_volume_only_grows_and_only_a_little(healthy_labs: list[SimulatedLab]) -> None:
+    for lab in healthy_labs[:100]:
+        for host in lab.rack.hosts:
+            usage = values(lab, host.name, "volume_usage_percent")
+            assert usage == sorted(usage)
+            assert usage[-1] - usage[0] <= 0.5
+            assert usage[-1] < 80
 
 
 def test_every_harmless_line_is_used(healthy_labs: list[SimulatedLab]) -> None:
@@ -485,14 +811,33 @@ def test_no_source_level_or_line_count_proves_a_fault(
         }
 
     assert origins(faulty_labs) <= origins(healthy_labs)
+    hosts = {host.name for host in rack.hosts}
 
     def counts(lab: SimulatedLab) -> Counter[str]:
         return Counter(line.subject for line in unusual_lines(lab))
 
+    # Per source and level too, routine lines included: "systemd logged 25 info
+    # lines" must happen in a healthy Lab as well. A container's source is its
+    # own service, so containers are taken together.
+    def by_origin(lab: SimulatedLab) -> Counter[tuple[str, str, str]]:
+        return Counter(
+            (line.subject, line.source if line.subject in hosts else "service", line.level)
+            for line in lab.history.logs
+        )
+
+    most_healthy: Counter[tuple[bool, str, str]] = Counter()
+    for lab in healthy_labs:
+        for (subject, source, level), count in by_origin(lab).items():
+            origin = (subject in hosts, source, level)
+            most_healthy[origin] = max(most_healthy[origin], count)
+    for healthy, faulty in zip(healthy_labs, faulty_labs, strict=False):
+        for (subject, source, level), count in (by_origin(faulty) - by_origin(healthy)).items():
+            # Twice as many, so that a busy host with a Fault on top fits as well.
+            assert 2 * count <= most_healthy[subject in hosts, source, level], (source, level)
+
     for healthy, faulty in zip(healthy_labs, faulty_labs, strict=False):
         added = counts(faulty) - counts(healthy)
         assert max(added.values()) <= MOST_SYMPTOM_LINES
-    hosts = {host.name for host in rack.hosts}
     for kind in (hosts, set(subjects) - hosts):
         seen = {counts(lab)[subject] for lab in healthy_labs for subject in kind}
         assert set(range(MOST_SYMPTOM_LINES + 1)) <= seen

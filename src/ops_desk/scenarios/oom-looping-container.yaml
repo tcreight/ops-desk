@@ -1,0 +1,11 @@
+# The auth container on pve-1 leaks memory: it climbs to its own limit, is
+# killed, starts again, and climbs again. The Incident alerts on the restarts
+# alone. A crash or a bad health check restarts a container too, so the memory
+# use and the kernel's lines on pve-1 are what explain it.
+name: oom-looping-container
+seed: 11
+lab_clock: 2026-12-01T03:00:00Z
+faults:
+  - {type: oom-looping-container, target: auth}
+incidents:
+  - {id: INC-1, summary: auth container restarted 3 times in 4 hours, fired_at: 2026-12-01T00:30:00Z, subject: auth}

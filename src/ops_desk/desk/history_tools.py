@@ -49,7 +49,10 @@ _METRIC_SERIES_DESCRIPTION = (
     "Read one metric of one host or container over a time window. "
     f"Host metrics: {_names(HOST_METRICS)}. "
     f"Only on a host with a GPU: {_names(GPU_METRICS)}. "
-    f"Container metrics: {_names(CONTAINER_METRICS)}."
+    f"Container metrics: {_names(CONTAINER_METRICS)}. "
+    "A container's memory_usage_percent is a share of its own memory limit; a host's is a "
+    "share of all its memory. disk_write_mib_per_s is the average since the sample before. "
+    "restart_count is the total since the container was created."
 )
 
 
