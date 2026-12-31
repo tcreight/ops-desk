@@ -17,4 +17,4 @@ After each Investigation the On-call agent sends its record to `POST /investigat
 - **Letting the Desk record its own tool calls**: it would be proof, but the Desk never sees the model, tokens, cost or Finding, and MCP calls to it carry no Investigation id.
 - **Anonymous writes on localhost**: rejected. Any web page open on that machine could post to it, and one more condition would stand between a public Desk and open writes.
 - **Alembic**: rejected, because it brings SQLAlchemy along for two tables and no ORM.
-- **A connection pool**: rejected. The Desk and Neon both scale to zero, so its connections would usually be dead when needed. The Desk connects for each report, at most four at a time.
+- **A connection pool**: rejected. The Desk and Neon both scale to zero, so its connections would usually be dead when needed. The Desk connects for each report, one report at a time.

@@ -31,9 +31,11 @@ from ops_desk.desk.auth import INVESTIGATIONS_WRITE
 from ops_desk.desk.database import DATABASE_VARIABLE, describe
 from ops_desk.desk.investigation_report import (
     MAX_REPORT_BYTES,
+    MAX_REPORT_VALUES,
     REPORT_VERSION,
     InvestigationReport,
     ReportedIncident,
+    has_too_many_values,
 )
 from ops_desk.desk.investigation_store import InvestigationStore, ReportConflictError
 from ops_desk.lab.backend import LabBackend
@@ -43,11 +45,8 @@ logger = logging.getLogger(__name__)
 
 INVESTIGATIONS_PATH = "/investigations"
 
-# For the whole body, so a slow trickle can't hold one of the places below.
+# For the whole body, so a slow trickle can't hold up the next report for long.
 READ_TIMEOUT_SECONDS = 30
-# Reports handled at once. Limits both the memory they take on a 256 MB machine
-# and the connections to Postgres.
-AT_ONCE = 4
 
 NO_AUTH = (
     "This Desk doesn't store Investigations, because it runs without auth and so"
@@ -109,10 +108,11 @@ class _StoreReports:
     def __init__(self, lab: LabBackend, store: InvestigationStore) -> None:
         self._lab = lab
         self._store = store
-        self._places = anyio.Semaphore(AT_ONCE)
+        # One report at a time, because the machine has 256 MB.
+        self._turn = anyio.Lock()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        async with self._places:
+        async with self._turn:
             response = await self._answer(Request(scope, receive))
         await response(scope, receive, send)
 
@@ -120,6 +120,8 @@ class _StoreReports:
         body = await _body_of(request)
         if isinstance(body, Response):
             return body
+        if has_too_many_values(body):
+            return _refusal(413, f"A report can have at most {MAX_REPORT_VALUES} values.")
         try:
             report = InvestigationReport.model_validate_json(body)
         except ValidationError as error:
@@ -190,6 +192,9 @@ def _reporter(request: Request) -> str:
 
 def _problems(error: ValidationError) -> str:
     """The first few, by field. Never the values: they could be long or private."""
+    if error.error_count() > 100:
+        # Listing them would take more memory than the report did.
+        return f"{error.error_count()} fields are wrong"
     problems = error.errors(include_input=False, include_url=False, include_context=False)
     if any(problem["loc"] == ("version",) for problem in problems):
         return f"this Desk reads version {REPORT_VERSION} of the report"

@@ -96,7 +96,7 @@ With auth on and `DESK_DATABASE_URL` set, the Desk stores what the On-call agent
 | no valid token, or a user who isn't allowed | 401, 403 or 503, as for `/mcp` |
 | a token without the `investigations:write` scope | 403 `insufficient_scope` |
 | a good report | 201 with its id, or 200 if the same report was stored before |
-| a report that is malformed, or larger than 4 MB | 422 or 413 |
+| a report that is malformed, or too large (over 4 MB or 50,000 JSON values) | 422 or 413 |
 | an Incident the Desk doesn't have, or a used report id with different content | 409 |
 | a good report, but the database can't be reached | 503 |
 | anything, on a Desk without auth or without a database | 501, once the token checks have passed |

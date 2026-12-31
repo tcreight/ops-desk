@@ -8,6 +8,7 @@ the contract together: the agent and the Desk can't import each other's model
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from decimal import Decimal
 from typing import Any
@@ -24,8 +25,12 @@ from psycopg.rows import dict_row
 from ops_desk.desk import investigation_routes
 from ops_desk.desk.auth import INVESTIGATIONS_WRITE, LAB_READ
 from ops_desk.desk.database import Database
-from ops_desk.desk.investigation_report import MAX_REPORT_BYTES
-from ops_desk.desk.investigation_store import InvestigationStore
+from ops_desk.desk.investigation_report import (
+    MAX_REPORT_BYTES,
+    InvestigationReport,
+    has_too_many_values,
+)
+from ops_desk.desk.investigation_store import InvestigationStore, Stored
 from ops_desk.lab.scenario import SCENARIOS, load_scenario
 from ops_desk.lab.simulated import SimulatedLab
 from ops_desk.oncall import cli
@@ -348,6 +353,48 @@ async def test_the_same_report_sent_at_once_is_stored_once(
     assert len(rows(database, "investigations")) == 1
 
 
+async def test_two_desks_storing_the_same_report_at_once_store_it_once(database: Database) -> None:
+    # As while a deploy replaces one with the other. Only Postgres can sort it out.
+    store = InvestigationStore(database, SCENARIO)
+    report = InvestigationReport.model_validate_json(json.dumps(a_report()))
+    results: list[Stored] = []
+
+    async def save() -> None:
+        results.append(await store.save(report, reported_by="user_1", sha256=b"same"))
+
+    async with anyio.create_task_group() as tasks:
+        for _ in range(6):
+            tasks.start_soon(save)
+    assert sorted(result.is_new for result in results) == [False] * 5 + [True]
+    assert len({result.id for result in results}) == 1
+    assert len(rows(database, "tool_calls")) == 1
+
+
+async def test_reports_are_handled_one_at_a_time(
+    desk: tuple[str, FakeIssuer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Several large ones at once wouldn't fit in the machine's memory.
+    url, issuer = desk
+    save = InvestigationStore.save
+    now = most = 0
+
+    async def counted(self: InvestigationStore, *args: Any, **options: Any) -> Stored:
+        nonlocal now, most
+        now += 1
+        most = max(most, now)
+        await anyio.sleep(0.05)
+        try:
+            return await save(self, *args, **options)
+        finally:
+            now -= 1
+
+    monkeypatch.setattr(InvestigationStore, "save", counted)
+    async with anyio.create_task_group() as tasks:
+        for _ in range(4):
+            tasks.start_soon(post, url, a_report(), issuer.token(scope=BOTH))
+    assert most == 1
+
+
 async def test_another_report_with_the_same_id_is_refused_and_changes_nothing(
     desk: tuple[str, FakeIssuer], database: Database
 ) -> None:
@@ -400,7 +447,7 @@ BAD_REPORTS: dict[str, Callable[[], bytes | dict[str, Any]]] = {
     "not JSON": lambda: b"{",
     "not UTF-8": lambda: b'{"version": "\xff"}',
     "a list": lambda: b"[]",
-    "nested too deep": lambda: b"[" * 100_000,
+    "nested too deep": lambda: b"[" * 40_000,
     "arguments nested too deep": lambda: (
         json.dumps(a_report())
         .replace('"arguments": {}', '"arguments": {"a": ' + "[" * 5000 + "]" * 5000 + "}")
@@ -521,6 +568,42 @@ async def test_a_body_that_is_too_large_is_refused_before_it_is_all_read(
             headers={"Authorization": f"Bearer {issuer.token(scope=BOTH)}"},
         )
     assert response.status_code == 413
+
+
+@pytest.mark.parametrize("values", ["[]", "{}", "1"])
+async def test_a_body_of_countless_tiny_values_is_refused_unread(
+    values: str, desk: tuple[str, FakeIssuer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Small enough to pass as a body, and many times larger once it is parsed.
+    def refuse(*_: object) -> None:
+        raise AssertionError("parsed it")
+
+    monkeypatch.setattr(investigation_routes.InvestigationReport, "model_validate_json", refuse)
+    url, issuer = desk
+    body = b"[" + b",".join([values.encode()] * 60_000) + b"]"
+    assert (await post(url, body, issuer.token(scope=BOTH))).status_code == 413
+
+
+def test_what_is_inside_a_string_is_not_counted_as_values() -> None:
+    # A tool's result is JSON in a string, so it is full of quotes and commas.
+    result = json.dumps([{"a": 'x"\\', "b": [1, 2]}] * 30_000)
+    assert not has_too_many_values(json.dumps(with_call(result=result)).encode())
+
+
+@pytest.mark.parametrize("piece", [b'"', b'\\"', b"\\", b'"\\'])
+def test_counting_takes_no_longer_on_a_body_made_for_it(piece: bytes) -> None:
+    body = piece * (MAX_REPORT_BYTES // len(piece))
+    started = time.monotonic()
+    has_too_many_values(body)
+    assert time.monotonic() - started < 5
+
+
+async def test_countless_mistakes_are_counted_and_not_listed(desk: tuple[str, FakeIssuer]) -> None:
+    url, issuer = desk
+    extra = {f"field_{number}": 1 for number in range(1000)}
+    response = await post(url, a_report(**extra), issuer.token(scope=BOTH))
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Not a valid report: 1000 fields are wrong"
 
 
 async def test_the_largest_report_allowed_is_stored(

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from decimal import Decimal
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
@@ -31,8 +32,23 @@ REPORT_VERSION = 1
 # The most a report may take. The largest answer any tool gives is about 60 kB,
 # and the agent makes at most 30 calls by default.
 MAX_REPORT_BYTES = 4 * 1024 * 1024
+# A real report is nearly all long strings. Many tiny values cost far more memory
+# to read than they take up in the body: 4 MB of them would need most of the
+# 256 MB machine.
+MAX_REPORT_VALUES = 50_000
 MAX_TOOL_CALLS = 1000
 MAX_ITEMS = 200
+
+
+# The closing quote is optional so that this matches at every opening one. If it
+# could fail, a body full of quotes would be read again from each of them.
+_JSON_STRING = re.compile(rb'"(?:[^"\\]++|\\.)*+"?', re.DOTALL)
+
+
+def has_too_many_values(body: bytes) -> bool:
+    """Whether the JSON in `body` is too costly to read. Doesn't parse it."""
+    outside_strings = _JSON_STRING.sub(b"", body)
+    return sum(outside_strings.count(mark) for mark in (b",", b"[", b"{")) > MAX_REPORT_VALUES
 
 
 def _storable(text: str) -> str:
