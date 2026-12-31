@@ -176,7 +176,7 @@ jobs:
           timeout 30 sh -c 'until curl -sf -o /dev/null http://127.0.0.1:9000/oauth2/jwks; do sleep 0.5; done'
           ONCALL_DESK_TOKEN="$(cat "$token")" uv run python -m tools.desk_smoke \
             http://127.0.0.1:8100 --scenario base --auth required
-          docker logs authed 2>&1 | grep "storage: on"
+          docker logs authed 2>&1 | grep '"storage": "on"'
       # reshaped-rack has different hosts from the default, so this fails if
       # DESK_SCENARIO is ignored.
       - name: Serve a chosen Scenario under a public hostname
