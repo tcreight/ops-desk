@@ -1,0 +1,19 @@
+# Puts flyctl at $RUNNER_TEMP/flyctl. One action, so the job that validates
+# fly.toml and the job that deploys it always use the same version.
+name: Install flyctl
+description: Download a pinned flyctl and check it against a committed hash.
+runs:
+  using: composite
+  steps:
+    # Fly's own setup action downloads flyctl without checking a hash.
+    - shell: bash
+      env:
+        # To bump, take the Linux_x86_64 line from that release's
+        # flyctl_<version>_checksums.txt.
+        FLYCTL_VERSION: "0.5.45"
+        FLYCTL_SHA256: "e0085b27f106b814b3a11105619212332db7afd5c5e707e91906cbc0dddc24f5"
+      run: |
+        tarball="flyctl_${FLYCTL_VERSION}_Linux_x86_64.tar.gz"
+        curl -sSfL -o "$RUNNER_TEMP/$tarball" "https://github.com/superfly/flyctl/releases/download/v${FLYCTL_VERSION}/${tarball}"
+        echo "${FLYCTL_SHA256}  $RUNNER_TEMP/${tarball}" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" flyctl
