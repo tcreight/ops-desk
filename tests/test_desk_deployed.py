@@ -13,25 +13,33 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
+
+from ops_desk.desk.__main__ import SHUTDOWN_TIMEOUT_SECONDS
 
 PUBLIC_HOST = "desk.example"
 STARTUP_TIMEOUT_SECONDS = 20
 
 
 @contextmanager
-def desk_process(**env: str) -> Generator[tuple[str, subprocess.Popen[bytes]]]:
-    """Run `desk` on 0.0.0.0 with `env` set; yield its base URL and process."""
+def desk_process(*python_args: str, **env: str) -> Generator[tuple[str, subprocess.Popen[bytes]]]:
+    """Run `desk` on 0.0.0.0 with `env` set; yield its base URL and process.
+
+    `python_args` replace `-m ops_desk.desk`, to start it another way.
+    """
+    entry = python_args or ("-m", "ops_desk.desk")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     process = subprocess.Popen(
-        [sys.executable, "-m", "ops_desk.desk", "--host", "0.0.0.0", "--port", str(port)],
+        [sys.executable, *entry, "--host", "0.0.0.0", "--port", str(port)],
         env={**os.environ, **env},
     )
     url = f"http://127.0.0.1:{port}"
@@ -99,3 +107,30 @@ def test_sigterm_shuts_the_desk_down_cleanly(capfd: pytest.CaptureFixture[str]) 
         process.send_signal(signal.SIGTERM)
         process.wait(timeout=5)
     assert "Application shutdown complete" in capfd.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_a_stuck_request_cannot_hold_up_shutdown() -> None:
+    # The real command, with the timeout cut to 1 s to keep the test quick.
+    short_timeout = (
+        "from ops_desk.desk import __main__ as desk; desk.SHUTDOWN_TIMEOUT_SECONDS = 1; desk.main()"
+    )
+    with desk_process("-c", short_timeout) as (url, process):
+        port = int(url.rsplit(":", 1)[1])
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            # Promise a body and never send it. The server answers "100
+            # Continue" when the Desk starts waiting for that body, so the
+            # request is known to be in progress when the signal arrives.
+            client.sendall(
+                b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                b"Content-Length: 10\r\nExpect: 100-continue\r\n\r\n"
+            )
+            assert client.recv(1024).startswith(b"HTTP/1.1 100")
+            process.send_signal(signal.SIGTERM)
+            process.wait(timeout=10)
+
+
+def test_the_desk_shuts_down_before_fly_kills_it() -> None:
+    fly = tomllib.loads((Path(__file__).parents[1] / "fly.toml").read_text())
+    assert fly["kill_signal"] == "SIGTERM"
+    assert fly["kill_timeout"] > SHUTDOWN_TIMEOUT_SECONDS

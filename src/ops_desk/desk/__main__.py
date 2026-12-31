@@ -18,7 +18,7 @@ from pathlib import Path
 import uvicorn
 
 from ops_desk.desk.app import create_app
-from ops_desk.lab.scenario import BASE_SCENARIO, SCENARIOS, ScenarioError, load_scenario
+from ops_desk.lab.scenario import BASE_SCENARIO, ScenarioError, load_scenario, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
 
 # How long open requests get to finish after SIGTERM. Must stay below
@@ -44,14 +44,10 @@ def _scenario(value: str) -> Path | Traversable:
     path = Path(value)
     if "/" in value or path.name != value or path.suffix:
         return path
-    packaged = {
-        entry.name.removesuffix(".yaml"): entry
-        for entry in SCENARIOS.iterdir()
-        if entry.name.endswith(".yaml")
-    }
+    packaged = packaged_scenarios()
     if value not in packaged:
         raise argparse.ArgumentTypeError(
-            f"no packaged Scenario named {value!r}; there are: {', '.join(sorted(packaged))}"
+            f"no packaged Scenario named {value!r}; there are: {', '.join(packaged)}"
             " (for a file, give its .yaml name or a path)"
         )
     return packaged[value]

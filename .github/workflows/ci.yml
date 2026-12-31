@@ -18,8 +18,10 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  # A newer push to a PR supersedes the older run. On main every merge gets a
-  # full run, since each merge deploys (AGENTS.md).
+  # A newer push to a PR supersedes the older run. On main a run that has
+  # started always finishes, so a deploy is never cut off. Only one run waits
+  # behind it: if several merges land meanwhile, GitHub drops all but the
+  # newest, which deploys their changes too.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -78,6 +80,13 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+      - uses: ./.github/actions/install-flyctl
+      # Validation is local, but flyctl won't start without some token. This is
+      # a placeholder: only the deploy step ever gets the real one.
+      - name: Validate fly.toml
+        env:
+          FLY_API_TOKEN: placeholder
+        run: '"$RUNNER_TEMP/flyctl" config validate --strict --app example-app'
       - name: Install the MCP client
         run: uv sync --locked
       - name: Build
@@ -134,29 +143,17 @@ jobs:
       cancel-in-progress: false
     env:
       FLY_APP: ${{ vars.FLY_APP }}
-      # To bump, take the Linux_x86_64 line from that release's
-      # flyctl_<version>_checksums.txt.
-      FLYCTL_VERSION: "0.5.45"
-      FLYCTL_SHA256: "e0085b27f106b814b3a11105619212332db7afd5c5e707e91906cbc0dddc24f5"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Checked against a committed hash, like gitleaks above. Fly's own action
-      # downloads flyctl without one.
-      - name: Install flyctl
-        run: |
-          tarball="flyctl_${FLYCTL_VERSION}_Linux_x86_64.tar.gz"
-          curl -sSfL -o "$RUNNER_TEMP/$tarball" "https://github.com/superfly/flyctl/releases/download/v${FLYCTL_VERSION}/${tarball}"
-          echo "${FLYCTL_SHA256}  $RUNNER_TEMP/${tarball}" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" flyctl
+      - uses: ./.github/actions/install-flyctl
       # --ha=false: one machine. The Desk is stateless and scales to zero, so a
       # standby would add cost and nothing else.
       - name: Deploy
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
-          "$RUNNER_TEMP/flyctl" config validate --strict --app "$FLY_APP"
           "$RUNNER_TEMP/flyctl" deploy --remote-only --ha=false --app "$FLY_APP" \
             --env "DESK_ALLOWED_HOSTS=${FLY_APP}.fly.dev"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2

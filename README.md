@@ -84,6 +84,13 @@ gh variable set FLY_APP --body "$APP"
 
 The next merge to `main` deploys. To deploy without waiting for one, re-run the latest `main` run: `gh run rerun "$(gh run list --workflow CI --branch main --limit 1 --json databaseId --jq '.[0].databaseId')"`. To pause deploys, run `gh variable delete FLY_APP`.
 
+If the deploy succeeds but the URL doesn't resolve, the app has no public IP addresses. The first deploy allocates them, but only logs a failure to do so, and later deploys don't try again. Allocate them by hand (both are free):
+
+```bash
+fly ips allocate-v6 --app "$APP"
+fly ips allocate-v4 --shared --app "$APP"
+```
+
 `fly.toml` sets the machine size, the health check and the Scenario that is served. The idle cost target is under $10 a month (ADR-0005). The machine stops when nobody is calling, and Fly then bills only its disk, at $0.15 per GB a month. Left running all month, this size costs about $2. The first call after an idle spell waits for the machine to start.
 
 ## Scenarios

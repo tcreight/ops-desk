@@ -42,6 +42,12 @@ SCENARIOS: Traversable = files("ops_desk") / "scenarios"
 BASE_SCENARIO: Traversable = SCENARIOS / "base.yaml"
 
 
+def packaged_scenarios() -> dict[str, Traversable]:
+    """Every packaged Scenario file by name (its file name without `.yaml`), sorted."""
+    entries = sorted(SCENARIOS.iterdir(), key=lambda entry: entry.name)
+    return {e.name.removesuffix(".yaml"): e for e in entries if e.name.endswith(".yaml")}
+
+
 class ScenarioError(ValueError):
     """A Scenario file that can't be loaded. Lists every problem, each with its field."""
 

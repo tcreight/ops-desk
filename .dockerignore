@@ -7,3 +7,5 @@
 !LICENSE
 !src
 **/__pycache__
+# Last, because the last match wins: `!src` lets these back in.
+**/.env*

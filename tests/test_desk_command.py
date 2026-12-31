@@ -9,7 +9,7 @@ import pytest
 
 from ops_desk.desk import __main__ as desk_main
 from ops_desk.desk.__main__ import main, parse_args
-from ops_desk.lab.scenario import SCENARIOS
+from ops_desk.lab.scenario import SCENARIOS, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
 
 
@@ -45,7 +45,7 @@ def test_a_scenario_file_can_be_chosen() -> None:
     assert parse_args(["--scenario", "lab.yaml"]).scenario == Path("lab.yaml")
 
 
-@pytest.mark.parametrize("name", ["base", "failing-disk", "reshaped-rack"])
+@pytest.mark.parametrize("name", packaged_scenarios())
 def test_a_packaged_scenario_can_be_chosen_by_name(name: str) -> None:
     # In a container there is no path to the packaged files worth knowing.
     assert parse_args(["--scenario", name]).scenario == SCENARIOS / f"{name}.yaml"
@@ -64,7 +64,7 @@ def test_an_unknown_scenario_name_lists_the_packaged_ones(
     assert raised.value.code == 2
     error = capsys.readouterr().err
     assert "no packaged Scenario named 'no-such'" in error
-    assert "base, failing-disk, reshaped-rack" in error
+    assert ", ".join(packaged_scenarios()) in error
 
 
 def test_the_environment_configures_the_desk(monkeypatch: pytest.MonkeyPatch) -> None:

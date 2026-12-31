@@ -17,7 +17,7 @@ import urllib.request
 
 from mcp import Client
 
-from ops_desk.lab.scenario import SCENARIOS, load_scenario
+from ops_desk.lab.scenario import load_scenario, packaged_scenarios
 from ops_desk.lab.simulated import SimulatedLab
 
 
@@ -37,7 +37,7 @@ def wait_for_health(base_url: str, timeout_seconds: float) -> None:
 
 async def check_list_hosts(base_url: str, scenario: str) -> None:
     """Call `list_hosts` and compare it with the packaged `scenario`'s hosts."""
-    lab = SimulatedLab(load_scenario(SCENARIOS / f"{scenario}.yaml"))
+    lab = SimulatedLab(load_scenario(packaged_scenarios()[scenario]))
     expected = {"result": [host.model_dump(mode="json") for host in lab.list_hosts()]}
     async with Client(f"{base_url}/mcp") as client:
         result = await client.call_tool("list_hosts", {})
@@ -48,7 +48,12 @@ async def check_list_hosts(base_url: str, scenario: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="desk_smoke", description="Smoke-test a running Desk.")
     parser.add_argument("url", help="base URL of the Desk, without /mcp")
-    parser.add_argument("--scenario", default="base", help="packaged Scenario it should serve")
+    parser.add_argument(
+        "--scenario",
+        choices=packaged_scenarios(),
+        default="base",
+        help="packaged Scenario it should serve",
+    )
     parser.add_argument("--timeout", type=float, default=60, help="seconds to wait for health")
     args = parser.parse_args()
     base_url = str(args.url).rstrip("/")
