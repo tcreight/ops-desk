@@ -211,5 +211,6 @@ pre {
   .number { left: calc(-1.5rem - 1px); }
 }
 @media print {
-  .site, .back, details { display: none; }
+  /* header.site by name: .site alone loses to the header's own display rule. */
+  header.site, footer.site, .back, details { display: none; }
 }

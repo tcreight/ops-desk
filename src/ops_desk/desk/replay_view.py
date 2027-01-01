@@ -257,7 +257,8 @@ def _about_a_series(
         points=" ".join(f"{x(point.at)},{y(point.value)}" for point in series.points),
         fired_x=x(fired_at) if first <= fired_at <= last else None,
         bottom=f"{bottom:g}",
-        top=f"{high:g}",
+        # Nothing rises above the bottom, as with all zeros: its own number is enough.
+        top=f"{high:g}" if height > 0 else "",
         start=hour(first),
         end=hour(last),
     )
