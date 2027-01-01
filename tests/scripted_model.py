@@ -75,7 +75,7 @@ class ScriptedModel:
         return turn
 
 
-# The README's sample run. The Desk's answers are real; these turns, their
+# The run in sample_report.txt. The Desk's answers are real; these turns, their
 # token counts and the Finding are written by hand.
 _PVE_3_LATENCY = {"subject": "pve-3", "metric": "disk_io_latency_ms"}
 SAMPLE_SCRIPT = (

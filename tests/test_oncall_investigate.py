@@ -43,6 +43,7 @@ from tests.scripted_model import (
 pytestmark = pytest.mark.anyio
 
 README = Path(__file__).resolve().parent.parent / "README.md"
+SAMPLE_REPORT = Path(__file__).resolve().parent / "sample_report.txt"
 
 
 @pytest.fixture
@@ -429,6 +430,22 @@ async def test_the_report_has_every_section(desk: DeskConnection) -> None:
     assert "## Recommended actions\n\nNone.\n" in report
 
 
-async def test_the_readme_sample_is_what_the_agent_prints(desk: DeskConnection) -> None:
+async def test_the_scripted_report_is_printed_exactly(desk: DeskConnection) -> None:
     report = render(await investigate_inc_1(desk, ScriptedModel(SAMPLE_SCRIPT)))
-    assert f"```text\n{report}```" in README.read_text(), report
+    assert report == SAMPLE_REPORT.read_text()
+
+
+def test_the_readme_sample_has_the_reports_layout() -> None:
+    # The README shows a live run, so its words and numbers can't be tested. Its
+    # headings and labels can: if they change, the README needs a new live run.
+    sample = README.read_text().split("### Sample output")[1].split("```text\n")[1].split("```")[0]
+    assert _layout(sample) == _layout(SAMPLE_REPORT.read_text())
+
+
+def _layout(report: str) -> list[str]:
+    """The report's headings, and the labels under the last one."""
+    lines = report.splitlines()
+    totals = lines[lines.index("# Time to diagnose") + 1 :]
+    return [line for line in lines if line.startswith("#")] + [
+        line.split(":")[0] for line in totals if line
+    ]

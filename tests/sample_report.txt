@@ -1,0 +1,38 @@
+Incident INC-1: pve-3 disk I/O latency above 200 ms (fired 2026-12-01T01:30:00+00:00, about pve-3)
+
+# Tool calls
+
+1. get_incident(incident_id="INC-1") [0.25 s]
+2. get_metric_series(subject="pve-3", metric="disk_io_latency_ms") [0.25 s]
+3. search_logs(subject="pve-3") [0.25 s]
+4. list_containers() [0.25 s]
+5. get_metric_series(subject="pve-3", metric="disk_reallocated_sectors") [0.25 s]
+6. get_metric_series(subject="pve-2", metric="disk_io_latency_ms") [0.25 s]
+
+# Finding
+
+## Diagnosis
+
+The disk sda in pve-3 is failing. Confidence is high: latency, sector counts and kernel errors all worsen together, and only on this host. The database, cache, media and backups containers run there and are at risk.
+
+## Evidence
+
+- Disk I/O latency on pve-3 held at 5 to 7 ms until 2026-11-30T18:00Z, then climbed to 308.3 ms at 2026-12-01T03:00Z.
+- Reallocated sectors on pve-3 rose from 2 to 86 over the same hours.
+- The kernel on pve-3 has logged repeated read I/O errors on sda since 2026-11-30T19:46Z, and smartd reports 33 unreadable (pending) sectors.
+- pve-2, the same kind of host, never went above 3.4 ms.
+
+## Recommended actions
+
+1. Check that the latest backups are good and are stored somewhere other than pve-3.
+2. Move the database, cache, media and backups containers to another node.
+3. Replace sda in pve-3.
+
+# Time to diagnose
+
+Model:         claude-sonnet-5-5
+Tool calls:    6
+Input tokens:  25,309 (13,400 read from cache, 11,900 written to it)
+Output tokens: 1,170
+Cost:          $0.0428
+Wall time:     3.2 s

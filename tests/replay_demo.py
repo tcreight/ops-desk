@@ -168,7 +168,7 @@ EXAMPLES = (
             ),
         ],
     ),
-    # The README's sample, with Remarks.
+    # The run in sample_report.txt, with Remarks.
     Example(
         "failing-disk",
         [

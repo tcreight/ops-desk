@@ -180,47 +180,58 @@ If a login stops working during an Investigation, or the Desk starts to refuse r
 
 ### Sample output
 
-**This is a scripted run, not a live one.** The tool calls ran against a real local Desk on the `failing-disk` Scenario. The model's side (which tools to call after the first, the Finding, the token counts) was written by hand in `tests/scripted_model.py`, and the times come from a test clock. A test keeps this sample identical to what the agent prints.
+This is a live run with `claude-sonnet-5-5`, against a local Desk on the `failing-disk` Scenario. The output is unedited. The Scenario's Fault is a failing disk on `pve-3`, which is what the Finding says. Another run will choose different tool calls and words.
 
 ```text
 Incident INC-1: pve-3 disk I/O latency above 200 ms (fired 2026-12-01T01:30:00+00:00, about pve-3)
 
 # Tool calls
 
-1. get_incident(incident_id="INC-1") [0.25 s]
-2. get_metric_series(subject="pve-3", metric="disk_io_latency_ms") [0.25 s]
-3. search_logs(subject="pve-3") [0.25 s]
-4. list_containers() [0.25 s]
-5. get_metric_series(subject="pve-3", metric="disk_reallocated_sectors") [0.25 s]
-6. get_metric_series(subject="pve-2", metric="disk_io_latency_ms") [0.25 s]
+1. get_incident(incident_id="INC-1") [0.00 s]
+2. get_incident() [0.00 s]
+3. get_host(name="pve-3") [0.00 s]
+4. get_metric_series(subject="pve-3", metric="disk_io_latency_ms") [0.00 s]
+5. list_containers() [0.00 s]
+6. get_metric_series(subject="pve-3", metric="disk_reallocated_sectors", start="2026-11-30T17:00:00Z") [0.00 s]
+7. get_metric_series(subject="pve-3", metric="disk_pending_sectors", start="2026-11-30T17:00:00Z") [0.00 s]
+8. get_metric_series(subject="pve-3", metric="disk_write_mib_per_s", start="2026-11-30T17:00:00Z") [0.00 s]
+9. get_metric_series(subject="pve-3", metric="volume_usage_percent", start="2026-11-30T17:00:00Z") [0.00 s]
+10. search_logs(subject="pve-3", start="2026-11-30T17:00:00Z") [0.00 s]
 
 # Finding
 
 ## Diagnosis
 
-The disk sda in pve-3 is failing. Confidence is high: latency, sector counts and kernel errors all worsen together, and only on this host. The database, cache, media and backups containers run there and are at risk.
+The disk /dev/sda on pve-3 is failing. Its SMART reallocated and pending sector counts are growing, the kernel is logging read I/O errors, and latency has climbed from about 6 ms to over 300 ms. It began around 18:00–19:00Z on 2026-11-30 and is still getting worse. Write load and volume usage were flat, so this isn't a workload or capacity problem. I'm highly confident in this diagnosis. I haven't measured the effect on individual containers, but the services on pve-3 are at risk of slow I/O, read errors and data loss.
 
 ## Evidence
 
-- Disk I/O latency on pve-3 held at 5 to 7 ms until 2026-11-30T18:00Z, then climbed to 308.3 ms at 2026-12-01T03:00Z.
-- Reallocated sectors on pve-3 rose from 2 to 86 over the same hours.
-- The kernel on pve-3 has logged repeated read I/O errors on sda since 2026-11-30T19:46Z, and smartd reports 33 unreadable (pending) sectors.
-- pve-2, the same kind of host, never went above 3.4 ms.
+- pve-3 disk_io_latency_ms was steady at about 5–7 ms until 2026-11-30T18:30Z. It then rose steadily to 211.6 ms at 01:30Z, when the alert fired. It was still rising at 308.3 ms at 03:00Z.
+- disk_reallocated_sectors went from 2 (flat until 18:30Z) to 3 at 19:00Z, then 86 at 03:00Z. The rate is accelerating.
+- disk_pending_sectors went from 0 at 17:30Z to 1 at 18:00Z, then 33 at 03:00Z. It climbs steadily.
+- smartd warnings on /dev/sda: reallocated count 2→3 at 19:00Z, 3→12 at 21:00Z, 12→29 at 23:00Z, 29→53 at 01:00Z and 53→86 at 03:00Z. Pending sectors went 4→12→19→26→33 over the same checks.
+- The kernel logged repeated 'I/O error, dev sda, sector ... op READ' errors from 19:46Z onward. The latest is at 02:46Z, at many different sectors.
+- disk_write_mib_per_s stayed flat at about 3–5.5 MiB/s throughout, so a change in write load doesn't explain the latency.
+- volume_usage_percent was flat at 57.7–57.8%, so the volume isn't filling up.
+- The other pve-3 log lines are unrelated noise: audit duplicate-record suppression, a chronyd time source that didn't answer, and a bluetooth firmware message for an adapter that isn't in use.
+- pve-3 hosts the database (postgres), cache (redis), media (jellyfin) and backups (restic-server) containers. I didn't query their metrics, so I haven't confirmed the impact on them.
 
 ## Recommended actions
 
-1. Check that the latest backups are good and are stored somewhere other than pve-3.
-2. Move the database, cache, media and backups containers to another node.
-3. Replace sda in pve-3.
+1. Treat /dev/sda on pve-3 as failing and replace it soon. The failure is accelerating, so act urgently.
+2. Check that backups of the pve-3 data are current and restorable before anything else. This covers the postgres database and the media and restic-server data. If the restic-server repository is on the same disk, also copy it to another host.
+3. Move or migrate the pve-3 workloads (postgres, redis, jellyfin, restic-server) to another host, such as pve-1 or pve-2, or to healthy storage. Do this before the disk fails completely.
+4. Run a full SMART check (smartctl -a, plus a long self-test if the disk is still responsive) to confirm the drive's health. Avoid heavy reads of the disk, because they can hasten its failure.
+5. After replacement, keep alerting on reallocated and pending sector counts, so that early SMART warnings like the ones from 18:00–19:00Z on 2026-11-30 get attention sooner.
 
 # Time to diagnose
 
 Model:         claude-sonnet-5-5
-Tool calls:    6
-Input tokens:  25,309 (13,400 read from cache, 11,900 written to it)
-Output tokens: 1,170
-Cost:          $0.0428
-Wall time:     3.2 s
+Tool calls:    10
+Input tokens:  20,273 (8,756 read from cache, 11,509 written to it)
+Output tokens: 1,901
+Cost:          $0.0487
+Wall time:     14.8 s
 ```
 
 ## Logs
