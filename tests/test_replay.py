@@ -304,6 +304,30 @@ async def test_the_list_comes_in_pages(database: Database, monkeypatch: pytest.M
             assert (await client.get("/replay", params={"page": page})).status_code == 404
 
 
+async def test_a_chart_of_zeros_has_one_zero_on_its_scale(database: Database) -> None:
+    def a_chart(*values: float) -> dict[str, Any]:
+        points = [
+            {"at": f"2026-12-01T0{hour}:00:00Z", "value": value}
+            for hour, value in enumerate(values)
+        ]
+        series = {
+            "subject": "nas-1",
+            "metric": "disk_pending_sectors",
+            "unit": "sectors",
+            "start": points[0]["at"],
+            "end": points[-1]["at"],
+            "points": points,
+        }
+        return a_call(name="get_metric_series", result=json.dumps(series))
+
+    address = await stored(database, tool_calls=[a_chart(0, 0, 0), a_chart(0, 2, 3)])
+    async with visiting(database) as client:
+        page = (await client.get(address)).text
+    scales = re.findall(r'<div class="scale"[^>]*><span>(.*?)</span><span>(.*?)</span>', page)
+    # The line is along the bottom, so a zero at the top as well would be wrong.
+    assert scales == [("", "0"), ("3", "0")]
+
+
 # --- What they must never show ---------------------------------------------------------
 
 
